@@ -216,11 +216,17 @@ REPORT_DIR="/var/log/server-baseline"   # audit reports and apply logs
 
 # Signing keys we trust for the nginx.org repository, as full 40-hex
 # fingerprints. Source: https://nginx.org/en/linux_packages.html, Debian
-# section (checked 1 Dec 2026). Only these keys are written to apt's keyring;
-# any other key in the downloaded file is ignored.
-NGINX_KEY_FPRS=("573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62")
-# The key above expires on 2027-05-24; nginx.org extends it before then.
-# Warn this many days ahead, then re-run the script to fetch the new one.
+# section (checked 4 Dec 2026), which lists all three. Only these keys are
+# written to apt's keyring; any other key in the downloaded file is ignored.
+# The repository is signed with the 2024 key 8540...B49F6B46 (short ID
+# 2FD21310B49F6B46): without it, apt-get update fails with NO_PUBKEY.
+NGINX_KEY_FPRS=(
+  "8540A6F18833A80E9C1653A42FD21310B49F6B46"   # signing-key-2@nginx.com, 2024, no expiry
+  "573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"   # signing-key@nginx.com, 2011, expires 2027-05-24
+  "9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3"   # signing-key-3@nginx.com, 2024, no expiry
+)
+# An expired key on the list is skipped. The audit (N2) warns this many days
+# before the LAST valid key on the list expires.
 KEY_WARN_DAYS=90
 
 # Names server-setup.conf may set (anything else there is refused)
@@ -344,11 +350,19 @@ detect_arch() {
 # repository's signature is missing, expired or too weak, and then silently
 # ignores that repository, so we look for those warnings ourselves.
 apt_update() {
-  apt-get update 2>&1 | tee "$TMP_DIR/apt-update.log"
+  local rc=0
+  apt-get update >"$TMP_DIR/apt-update.log" 2>&1 || rc=$?
+  cat "$TMP_DIR/apt-update.log"
   if grep -E 'NO_PUBKEY|EXPKEYSIG|KEYEXPIRED|BADSIG|Missing key|verification failed|not considered secure|is not bound|Policy rejected|is not signed' \
        "$TMP_DIR/apt-update.log" >"$TMP_DIR/apt-sig.log"; then
     warn "apt reported signature problems; the affected repository is NOT being used:"
     cat "$TMP_DIR/apt-sig.log" >&2
+  fi
+  if ((rc != 0)); then
+    if grep -q 'nginx.org' "$TMP_DIR/apt-sig.log" 2>/dev/null; then
+      die "apt cannot verify nginx.org's repository: it is signed with a key that is not in NGINX_KEY_FPRS (B0). Compare the NO_PUBKEY id above with the fingerprints on https://nginx.org/en/linux_packages.html; a newer server-setup.sh trusts it, or add it to NGINX_KEY_FPRS in B0 yourself"
+    fi
+    die "apt-get update failed (exit code $rc); see the lines above"
   fi
 }
 
@@ -379,15 +393,19 @@ verify_signing_keys() {
     fi
   done
   ((${#keep[@]})) || die "none of the expected fingerprints ($*) is in the downloaded key file — refusing to trust it"
+  # An expired key is left out (apt would ignore it anyway); the others stay.
+  local -a valid=()
   now="$(date +%s)"
   for f in "${keep[@]}"; do
     exp="$(gpg --homedir "$home" --batch --with-colons --list-keys "$f" | awk -F: '$1=="pub"{print $7; exit}')"
-    [[ -z "$exp" ]] && continue                      # key without expiry date
-    days=$(( (exp - now) / 86400 ))
-    ((days >= 0)) || die "key $f expired on $(date -u -d "@$exp" +%F); check nginx.org for a refreshed key"
-    ((days >= KEY_WARN_DAYS)) || warn "key $f expires on $(date -u -d "@$exp" +%F) ($days days); re-run this script after nginx.org publishes the extended key"
+    if [[ -n "$exp" ]]; then
+      days=$(( (exp - now) / 86400 ))
+      if ((days < 0)); then warn "left out: $f expired on $(date -u -d "@$exp" +%F)"; continue; fi
+    fi
+    valid+=("$f")
   done
-  gpg --homedir "$home" --batch --export "${keep[@]}" >"$dest"
+  ((${#valid[@]})) || die "every allow-listed nginx key in the download has expired; check https://nginx.org/en/linux_packages.html for the current fingerprints"
+  gpg --homedir "$home" --batch --export "${valid[@]}" >"$dest"
 }
 
 
@@ -415,10 +433,13 @@ apply_updates() {
   apt-get install -y htop curl git nano jq ca-certificates gnupg sudo
 
   # Time sync. Consensus nodes and log evidence both need an accurate clock.
-  # chrony replaces systemd-timesyncd. Add your provider's NTP servers in
-  # /etc/chrony/sources.d/ if they have them.
-  apt-get install -y chrony
-  if has_systemd; then systemctl enable --now chrony; fi
+  # systemd-timesyncd: Debian's own small NTP client. (Earlier versions of
+  # this script installed chrony; it is removed again, the two conflict.)
+  # Your provider's NTP server, if it has one, goes in a file in
+  # /etc/systemd/timesyncd.conf.d/ as  [Time]  NTP=ntp.example.net
+  if dpkg -s chrony >/dev/null 2>&1; then apt-get purge -y chrony; fi
+  apt-get install -y systemd-timesyncd
+  if has_systemd; then timedatectl set-ntp true || warn "could not switch on NTP time sync (timedatectl set-ntp true)"; fi
 
   # Automatic security updates: Debian security fixes install daily. The
   # server never reboots by itself; the audit tells you when a new kernel
@@ -474,7 +495,7 @@ reboot_required() {
 #
 #  Two improvements over the copy-paste version:
 #   * verify_signing_keys (above) compares machine-readable fingerprints and
-#     keeps ONLY the allow-listed key, before anything lands in the trusted
+#     keeps ONLY the allow-listed keys, before anything lands in the trusted
 #     location /usr/share/keyrings.
 #   * The pin is scoped: nginx and its modules get 900 (preferred over
 #     Debian), everything else from that repository gets 100 (never replaces
@@ -1854,7 +1875,7 @@ c_reboot() { if reboot_required; then echo "running $(uname -r), installed $(new
 c_time() {
   if command -v timedatectl >/dev/null && [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == yes ]]; then return 0; fi
   if command -v chronyc >/dev/null && chronyc -n tracking 2>/dev/null | grep -q 'Leap status *: Normal'; then return 0; fi
-  echo "clock is not synchronised (timedatectl / chronyc tracking)"; return 1
+  echo "clock is not synchronised: see  timedatectl timesync-status  (outgoing UDP 123 must be allowed by the provider)"; return 1
 }
 c_apparmor() {
   if command -v aa-enabled >/dev/null && [[ "$(aa-enabled 2>/dev/null)" == Yes ]]; then return 0; fi
@@ -2011,7 +2032,9 @@ c_nginx_keyring() {
 c_nginx_expiry() {
   [[ -f "$NGINX_KEYRING" ]] || return 2
   local home exp days; home="$(mktemp -d "$TMP_DIR/gpg.XXXXXX")"
-  exp="$(gpg --homedir "$home" --batch --with-colons --show-keys "$NGINX_KEYRING" 2>/dev/null | awk -F: '$1=="pub" && $7!=""{print $7}' | sort -n | head -n1)"
+  # the LAST date on which a key in the keyring is still valid; a key
+  # without an expiry date means "no end"
+  exp="$(gpg --homedir "$home" --batch --with-colons --show-keys "$NGINX_KEYRING" 2>/dev/null          | awk -F: '$1=="pub"{n++; if ($7=="") inf=1; else if ($7>m) m=$7} END{if (n && !inf) print m}')"
   [[ -n "$exp" ]] || return 0
   days=$(( (exp - $(date +%s)) / 86400 ))
   ((days >= 0)) || { echo "nginx signing key expired on $(date -u -d "@$exp" +%F): apt ignores the repo"; return 3; }
