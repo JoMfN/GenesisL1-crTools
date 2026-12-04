@@ -568,6 +568,24 @@
       .facts th { border-bottom: 0; padding-bottom: 0; }
       .facts td { padding-top: 4px; }
     }
+    .check {
+      display: flex;
+      gap: 10px;
+      align-items: baseline;
+      margin: -12px 0 22px;
+      padding: 9px 14px;
+      border-radius: 14px;
+      border: 1px solid rgba(109, 247, 154, 0.38);
+      background: rgba(109, 247, 154, 0.08);
+      color: #dcffe8;
+      font-size: 0.95rem;
+    }
+    .check::before { content: "✓ Check"; flex: 0 0 auto; font-weight: 800; color: var(--ok); }
+    .check > span { min-width: 0; overflow-wrap: anywhere; }
+    .check code { white-space: normal; }
+    @media (max-width: 560px) {
+      .check { flex-direction: column; gap: 2px; }
+    }
   </style>
 </head>
 <body>
@@ -577,13 +595,14 @@
         <div class="badge-row">
           <span class="badge">🧬 GenesisL1 infrastructure</span>
           <span class="badge">🐧 Debian 12 bookworm · 13 trixie</span>
+          <span class="badge">💻 amd64 · arm64</span>
           <span class="badge">🛡️ CIS Level 1 baseline + audit</span>
           <span class="badge">🔁 Idempotent</span>
           <span class="badge">🎓 Annotated for teaching</span>
         </div>
         <h1>A fresh <span>Debian</span> server, step by step</h1>
         <p class="subtitle">
-          A guided, security-baselined install for a new validator, sentry, backup or RPC host: SSH keys, a named admin account, updates that patch themselves, nginx from nginx.org, a firewall, SSH and kernel hardening, optional developer runtimes, rootless Docker and remote storage. Every step is in <strong>server-setup.sh</strong>, which also checks the result and writes a PASS / WARN / FAIL report you can hand to an auditor. This page explains why each step is there.
+          A guided, security-baselined install for a new validator, sentry, backup or RPC host, on amd64 or arm64: SSH keys, a named admin account, updates that patch themselves, nginx from nginx.org, a firewall, kernel hardening, Go for building the node, optional developer runtimes, rootless Docker and remote storage, and, as the very last step, SSH locked down with a confirm-or-undo safety net. Every step is in <strong>server-setup.sh</strong>, which also checks the result and writes a PASS / WARN / FAIL report you can hand to an auditor. This page follows the order in which the script runs, explains why each step is there, and ends every step with a check.
         </p>
         <div class="button-row">
           <a class="big-btn" href="server-setup.sh" download>Download server-setup.sh ↓</a>
@@ -595,10 +614,11 @@
       <aside class="hero-card">
         <h2>Core idea</h2>
         <ul>
-          <li><strong>Part A</strong> runs on your workstation: check the server's identity, make a key, put every key that may log in on one reviewed list, copy it, test it.</li>
-          <li><strong>Part B</strong> runs on the server as root, in two phases. Phase 1 builds the baseline and your admin account. Phase 2 (<span class="inline-code">HARDEN_SSH="yes"</span>) closes password and root logins.</li>
+          <li><strong>Part A</strong> runs on your workstation: two values typed once, the server's identity checked, a key made, every key that may log in on one reviewed list, and a settings file written for you.</li>
+          <li><strong>Part B</strong> runs on the server as root, in one run: the baseline, your admin account (it asks once for its sudo password), Go, and last, SSH without root and passwords.</li>
+          <li>You confirm the SSH change from a new terminal within 15 minutes. If you cannot, it undoes itself.</li>
           <li>Every run ends with an audit. <span class="inline-code">--audit</span> only checks and changes nothing.</li>
-          <li>Optional sections (Python, Node.js, CUDA, Docker, mounts) are commented out until you need them, and each one verifies what it downloads.</li>
+          <li>Optional sections (Python, Node.js, CUDA, Docker, mounts) wait until you need them, and each one verifies what it downloads.</li>
           <li>Safe to re-run: the script only changes what is not yet in the desired state.</li>
         </ul>
       </aside>
@@ -612,15 +632,17 @@
       <a href="#base">2 · Updates</a>
       <a href="#nginx">3 · nginx</a>
       <a href="#ufw">4 · ufw</a>
-      <a href="#accounts">5 · Accounts &amp; SSH</a>
+      <a href="#accounts">5 · Admin account</a>
       <a href="#logging">6 · Logging &amp; kernel</a>
-      <a href="#python">7 · Python</a>
-      <a href="#node">8 · Node.js</a>
-      <a href="#cuda">9 · CUDA</a>
-      <a href="#docker">10 · Rootless Docker</a>
-      <a href="#storage">11 · Storage</a>
-      <a href="#run">12 · Run &amp; audit</a>
-      <a href="#ansible">13 · Ansible</a>
+      <a href="#go">7 · Go</a>
+      <a href="#python">8 · Python</a>
+      <a href="#node">9 · Node.js</a>
+      <a href="#cuda">10 · CUDA</a>
+      <a href="#docker">11 · Rootless Docker</a>
+      <a href="#storage">12 · Storage</a>
+      <a href="#lockdown">13 · Lock SSH</a>
+      <a href="#run">14 · Run &amp; audit</a>
+      <a href="#ansible">15 · Ansible</a>
     </div>
   </nav>
 
@@ -633,82 +655,122 @@
         <h2>The plan</h2>
       </div>
       <p>
-        A new server goes from "root password in an email from the VPS provider" to "hardened host that only answers on the ports you chose, with a report that proves it". The order matters: secure the access first, then install, then close the doors, then check.
+        A new server goes from "root password in an email from the VPS provider" to "hardened host that only answers on the ports you chose, with a report that proves it". The order matters: secure the access first, then install, close the doors last, then check. The sections below follow the order in which the script runs, so you can read along while it works.
       </p>
 
       <div class="flow">
         <div class="flow-step">
           <div class="flow-icon">🔑</div>
-          <div><strong>SSH keys on your workstation <span class="step-tag">workstation</span></strong><span>Check the server's fingerprint, generate a key, collect the keys that may log in on one reviewed list, copy it, test it in a new terminal. <a href="#ssh-keys">Section 1</a></span></div>
+          <div><strong>SSH keys, and your two values <span class="step-tag">workstation</span></strong><span>Set the server's IP and your admin name once. Check the server's fingerprint, make a key, put the keys that may log in on one reviewed list, copy it, test it, then ship the script with its settings. <a href="#ssh-keys">Section 1</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">📦</div>
-          <div><strong>Updates, time sync, automatic security updates <span class="step-tag now">active</span></strong><span>full-upgrade, base tools, chrony, unattended-upgrades. <a href="#base">Section 2</a></span></div>
+          <div><strong>B1 · Updates, time sync, automatic security updates <span class="step-tag now">active</span></strong><span>full-upgrade, base tools, chrony, unattended-upgrades. <a href="#base">Section 2</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">🌐</div>
-          <div><strong>nginx from nginx.org <span class="step-tag now">active</span></strong><span>Signing key checked against an allow-list, scoped pin, version hidden, unknown host names refused. <a href="#nginx">Section 3</a></span></div>
+          <div><strong>B2 · nginx from nginx.org <span class="step-tag now">active</span></strong><span>Signing key checked against an allow-list, scoped pin, version hidden, unknown host names refused. <a href="#nginx">Section 3</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">🧱</div>
-          <div><strong>ufw: deny in, allow out <span class="step-tag now">active</span></strong><span>SSH rate-limited, 80 and 443 open, IPv6 filtered too, no lockout when the SSH port changes. <a href="#ufw">Section 4</a></span></div>
+          <div><strong>B3 · ufw: deny in, allow out <span class="step-tag now">active</span></strong><span>SSH rate-limited, 80 and 443 open, IPv6 filtered too, no lockout when the SSH port changes. <a href="#ufw">Section 4</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">👤</div>
-          <div><strong>Phase 1: your named admin account <span class="step-tag now">active</span></strong><span>Your reviewed keys, sudo with a password and a log of every command, password rules, login banner. <a href="#accounts">Section 5</a></span></div>
-        </div>
-        <div class="flow-step">
-          <div class="flow-icon">🔒</div>
-          <div><strong>Phase 2: key-only SSH, no root login <span class="step-tag day">opt-in switch</span></strong><span>Only after you logged in and used sudo as your admin account. <a href="#phase2">Section 5.2</a>, or the minimum by hand: <a href="#by-hand">5.5</a></span></div>
+          <div><strong>B4 · Your named admin account <span class="step-tag now">active</span></strong><span>Your reviewed keys, sudo with a log of every command, password rules, login banner, and a sudo password the run asks you for once. <a href="#accounts">Section 5</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">📜</div>
-          <div><strong>Logging and kernel hardening <span class="step-tag now">active</span></strong><span>Persistent journal, network sysctls, no core dumps. <a href="#logging">Section 6</a></span></div>
+          <div><strong>B5–B6 · Logging and kernel hardening <span class="step-tag now">active</span></strong><span>Persistent journal, network sysctls, no core dumps. <a href="#logging">Section 6</a></span></div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-icon">🐹</div>
+          <div><strong>B7 · Go from go.dev <span class="step-tag now">active</span></strong><span>Checked against go.dev's published checksum, on every login's PATH, for amd64 or arm64. Installed before anything needs it. <a href="#go">Section 7</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">🧰</div>
-          <div><strong>Runtimes: conda or venv, Node.js, CUDA, rootless Docker <span class="step-tag day">commented out</span></strong><span><a href="#python">Sections 7 to 10</a></span></div>
+          <div><strong>B8 · Runtimes: conda or venv, Node.js, CUDA, rootless Docker <span class="step-tag day">commented out</span></strong><span><a href="#python">Sections 8 to 11</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">💾</div>
-          <div><strong>Remote storage: sshfs, WebDAV, CIFS, S3 <span class="step-tag now">tools active</span> <span class="step-tag day">mounts commented</span></strong><span>Encrypt with restic before data leaves the server. <a href="#storage">Section 11</a></span></div>
+          <div><strong>B9 · Remote storage: sshfs, WebDAV, CIFS, S3 <span class="step-tag now">tools active</span> <span class="step-tag day">mounts commented</span></strong><span>Encrypt with restic before data leaves the server. <a href="#storage">Section 12</a></span></div>
+        </div>
+        <div class="flow-step">
+          <div class="flow-icon">🔒</div>
+          <div><strong>B10 · Last: close root and password login, then you confirm <span class="step-tag now">active, last</span></strong><span>Confirm from a new terminal within 15 minutes. If you cannot, the SSH settings go back by themselves. <a href="#lockdown">Section 13</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">✅</div>
-          <div><strong>Audit: 54 checks, one report per run <span class="step-tag now">every run</span></strong><span>Written to <code>/var/log/server-baseline/</code>. <a href="#run">Section 12</a></span></div>
+          <div><strong>B11 · Audit: 55 checks, one report per run <span class="step-tag now">every run</span></strong><span>Written to <code>/var/log/server-baseline/</code>. <a href="#run">Section 14</a></span></div>
         </div>
       </div>
 
-      <h3>The settings block</h3>
-      <p>Everything you would normally change sits at the top of Part B (section B0). Edit these, nothing else, and re-run.</p>
+      <h3 id="settings">Your settings: one small file, not the script</h3>
+      <p>You never edit the script. Your choices go in <code>server-setup.conf</code>, next to the script on the server, one <code>NAME="value"</code> per line. Step A5 writes it for you from the admin name you set at the start of section 1. Anything you leave out keeps its default, and the script stays exactly as published, so the checksum in every report still identifies it.</p>
       <div class="code-block">
-        <div class="code-title"><span>server-setup.sh · B0. Settings</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ADMIN_USER=""                 # your named sudo account, e.g. "joe" (empty = skip)
+        <div class="code-title"><span>server-setup.conf, as A5 writes it</span></div>
+        <pre><code>ADMIN_USER="jo"
+ADMIN_KEYS_FILE="/root/admin_keys.pub"</code></pre>
+      </div>
+      <p>The defaults, from section B0 of the script. To change one, add its line to <code>server-setup.conf</code> with your value:</p>
+      <div class="code-block">
+        <div class="code-title"><span>server-setup.sh · B0. Settings (defaults)</span><button class="copy-btn">Copy</button></div>
+        <pre><code># -----------------------------------------------------------------------------
+#  B0. Settings
+# -----------------------------------------------------------------------------
+#  These are the defaults. Do not edit them here: put your own values in
+#  server-setup.conf next to this script (A5 writes it for you), one
+#  NAME="value" per line, for example
+#      ADMIN_USER="jo"
+#      ADMIN_KEYS_FILE="/root/admin_keys.pub"
+#  The script then stays exactly as published (its checksum in the report
+#  still matches), and your settings survive an update of the script.
+ADMIN_USER=""                 # your named sudo account, e.g. "jo" (empty = none)
 ADMIN_KEYS_FILE=""            # reviewed list of public keys for ADMIN_USER (A1b), e.g. "/root/admin_keys.pub"; empty = copy root's keys
-SSH_PORT="22"                 # takes effect in sshd with HARDEN_SSH="yes" (B5)
+SSH_PORT="22"                 # sshd moves to this port in B10
 SSH_RATE_LIMIT="yes"          # ufw "limit": blocks an IP after 6 new SSH connections in 30 s
-HARDEN_SSH="no"               # phase 2: "yes" once login + sudo as ADMIN_USER works
+HARDEN_SSH="yes"              # B10, last step: close root login and password login
+SSH_CONFIRM_MINUTES="15"      # B10 undoes the SSH change unless you confirm in time; 0 = no undo (automation only)
 NGINX_CHANNEL="stable"        # "stable" (even minor, e.g. 1.30) or "mainline" (odd, e.g. 1.31)
 NGINX_SITES_LAYOUT="yes"      # add Debian-style sites-available/sites-enabled to nginx.org's nginx
 NGINX_HARDEN="yes"            # hide the version, refuse unknown host names (B2)
 ENABLE_UFW="yes"              # "no" installs ufw but leaves it disabled
 AUTO_SECURITY_UPDATES="yes"   # unattended-upgrades for Debian security fixes, no auto-reboot
-KERNEL_HARDENING="yes"        # network and kernel sysctl hardening (B7)
+KERNEL_HARDENING="yes"        # network and kernel sysctl hardening (B6)
+INSTALL_GO="yes"              # Go from go.dev into /usr/local/go, on every login's PATH (B7)
+GO_VERSION="1.24.13"          # GenesisL1 v1.6.2.1 builds with Go 1.23.12 to 1.25.x
+GO_SHA256_AMD64=""            # optional pin: the first run prints the checksum it verified
+GO_SHA256_ARM64=""            #   for this machine; paste it here to refuse anything else later
 INSTALL_MOUNT_TOOLS="yes"     # sshfs, davfs2, cifs-utils (B9)
 REPORT_DIR="/var/log/server-baseline"   # audit reports and apply logs
 
-NGINX_KEY_FPRS=("573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62")   # allow-list of nginx.org keys
-KEY_WARN_DAYS=90              # warn this long before that key expires (2027-05-24)</code></pre>
+# Signing keys we trust for the nginx.org repository, as full 40-hex
+# fingerprints. Source: https://nginx.org/en/linux_packages.html, Debian
+# section (checked 1 Dec 2026). Only these keys are written to apt's keyring;
+# any other key in the downloaded file is ignored.
+NGINX_KEY_FPRS=("573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62")
+# The key above expires on 2027-05-24; nginx.org extends it before then.
+# Warn this many days ahead, then re-run the script to fetch the new one.
+KEY_WARN_DAYS=90</code></pre>
       </div>
-
+      <div class="callout info">
+        <strong>Strict on purpose</strong>
+        <p>The script runs as root, so it reads the settings file carefully. The file must belong to root and be writable only by root. Each line is <code>NAME="value"</code> or a note starting with <code>#</code>. A value may not contain <code>$</code>, backquotes, backslashes or quotes, so nothing in it can run as a command. An unknown name, or a value such as <code>"yse"</code>, stops the run with the line number, instead of quietly meaning "no".</p>
+      </div>
       <div class="callout info">
         <strong>What "idempotent" means here</strong>
         <p>Running the script twice leaves the server exactly as running it once. Four things make that true: <code>apt-get install -y</code> does nothing for packages already installed, <code>write_file</code> rewrites a file only when its content differs, <code>ensure_line</code> appends a line only if it is missing, and ufw itself skips rules it already has. A chemist might recognise the idea: the script describes a <em>state</em>, and like a state function the result does not depend on how many times you walked the path. In a test, the second run wrote nothing at all.</p>
       </div>
 
       <div class="callout ok">
+        <strong>What changed on 4 December 2026</strong>
+        <p>One run instead of two phases: the run asks once for your admin's sudo password and, as its last step, closes root and password login, with a 15-minute confirm-or-undo safety net (section 13). Go is installed as step 7, checked against go.dev's published checksum, on amd64 and arm64 (section 7). Settings moved to <code>server-setup.conf</code>. Every architecture-specific download picks amd64 or arm64, and any other machine stops at the start with a clear message. This guide now follows the run order, and every step ends with a check line, like the one below.</p>
+      </div>
+      <div class="check"><span>a green line like this one tells you what to look at after a step, and what you should see.</span></div>
+
+      <div class="callout">
         <strong>What the security review changed (1 December 2026)</strong>
-        <p>SSH hardening now happens in two phases with a named admin account, so root and password logins can be closed without locking you out. The nginx key is checked field by field against an allow-list, because the old text search accepted a forged key in a test. The apt pin is scoped to nginx packages. Updates use <code>full-upgrade</code> and patch themselves daily. ufw filters IPv6 and rate-limits SSH. New sections set up logging and kernel hardening. Every optional download is verified, credentials are never echoed into files, and every run ends with an audit report. Keys come first: the admin account gets one reviewed key list, and every report lists each key that can log in.</p>
+        <p>A named admin account, so root and password logins can be closed without locking you out. The nginx key is checked field by field against an allow-list, because the old text search accepted a forged key in a test. The apt pin is scoped to nginx packages. Updates use <code>full-upgrade</code> and patch themselves daily. ufw filters IPv6 and rate-limits SSH. Logging and kernel hardening were added. Every optional download is verified, credentials are never echoed into files, and every run ends with an audit report. Keys come first: the admin account gets one reviewed key list, and every report lists each key that can log in.</p>
       </div>
     </section>
 
@@ -722,84 +784,129 @@ KEY_WARN_DAYS=90              # warn this long before that key expires (2027-05-
         A key pair is a padlock and its key. The <strong>public key</strong> (the padlock, <code>.pub</code>) can be handed to every server you own. The <strong>private key</strong> never leaves your workstation. The server challenges you to prove you hold the private half without ever sending it. An Ed25519 key offers about 2<sup>128</sup> work against brute force; a typical password offers a few billion guesses.
       </p>
 
+      <h3 id="two-values">Two values, typed once</h3>
+      <p>Every command in this section reads two values from your terminal: the server's address and the name you want for your admin account. Set them once, in the terminal you use for this whole section. Nothing else needs filling in.</p>
+      <div class="code-block">
+        <div class="code-title"><span>Workstation · set once</span><button class="copy-btn">Copy</button></div>
+        <pre><code>SERVER_IP=203.0.113.10     # your server's IP address, from the provider's panel
+ADMIN=jo                   # the name you want for your admin account on the server</code></pre>
+      </div>
+      <div class="check"><span><code>echo "$ADMIN@$SERVER_IP"</code> → your admin name and your server's IP. Opening a new terminal later? Paste the same two lines there too.</span></div>
+
       <h3>A0 · Is this really your server?</h3>
       <p>On the first connection SSH shows the server's fingerprint and asks whether to trust it. Typing <code>yes</code> blindly trusts whoever answered, which on a hostile network may not be your server. Read the real fingerprint through a channel that does not use that network, the provider's web console, and compare.</p>
       <div class="code-block">
         <div class="code-title"><span>A0 · In the provider's web console, on the server</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-# 256 SHA256:…  root@debian (ED25519)   ← must equal what ssh shows you on first connect</code></pre>
+        <pre><code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code></pre>
       </div>
+      <div class="check"><span>the <code>SHA256:…</code> value there is the same, character for character, as the one ssh shows you on your first connection in A2. Only then type <code>yes</code>.</span></div>
 
+      <h3>A1 · Make a key</h3>
       <div class="code-block">
         <div class="code-title"><span>A1 · Generate a key (workstation)</span><button class="copy-btn">Copy</button></div>
-        <pre><code># -t ed25519 modern curve · -a 100 KDF rounds on the passphrase · -C comment · -f file name
-ssh-keygen -t ed25519 -a 100 -C "joe@workstation-$(date +%Y%m%d)" -f ~/.ssh/id_ed25519_genesis
+        <pre><code># -t ed25519 modern curve · -a 100 KDF rounds on the passphrase · -f file name
+# -C a comment, filled in for you: your login name, this computer, today
+ssh-keygen -t ed25519 -a 100 -C "$USER@$(hostname)-$(date +%Y%m%d)" -f ~/.ssh/id_ed25519_genesis
 
 # let ssh-agent remember the passphrase for this session
 eval "$(ssh-agent -s)"
 ssh-add ~/.ssh/id_ed25519_genesis
 
 # hardware-backed alternative (YubiKey / FIDO2):
-# ssh-keygen -t ed25519-sk -O resident -O verify-required -C "joe@yubikey"</code></pre>
+# ssh-keygen -t ed25519-sk -O resident -O verify-required -C "$USER@yubikey"</code></pre>
       </div>
+      <div class="check"><span>always set a passphrase when ssh-keygen asks. Then <code>ssh-add -l</code> → one line ending in <code>(ED25519)</code>.</span></div>
 
       <h3 id="key-list">A1b · Organise your keys before the server sees any</h3>
-      <p>Decide which keys may log in as you, and keep exactly those in one file: one <strong>public</strong> key per line, each with a comment that names the person and the machine. That file is your access list. It answers the first question an auditor asks about SSH, "who can log in, and with which key?", and the script installs it for your admin account when <code>ADMIN_KEYS_FILE</code> is set (section 5). Without it, the script copies whatever root has, including keys nobody reviewed, such as one a provider's panel or a server image added.</p>
+      <p>Decide which keys may log in as you, and keep exactly those in one file: one <strong>public</strong> key per line, each with a comment that names the person and the machine. That file is your access list. It answers the first question an auditor asks about SSH, "who can log in, and with which key?", and the script installs it for your admin account (section 5). Without it, the script copies whatever root has, including keys nobody reviewed, such as one a provider's panel or a server image added.</p>
       <div class="code-block">
         <div class="code-title"><span>A1b · One reviewed key list (workstation)</span><button class="copy-btn">Copy</button></div>
         <pre><code># one PUBLIC key per line; lines starting with # are notes
 cat ~/.ssh/id_ed25519_genesis.pub &gt; admin_keys.pub                 # this workstation
-# cat ~/keys/laptop.pub ~/keys/yubikey.pub &gt;&gt; admin_keys.pub      # your other machines
-
-ssh-keygen -lf admin_keys.pub     # one line per key: bits, fingerprint, comment, type
-# 256 SHA256:…  joe@workstation-20261201 (ED25519)</code></pre>
+# cat ~/keys/laptop.pub ~/keys/yubikey.pub &gt;&gt; admin_keys.pub      # your other machines</code></pre>
       </div>
+      <div class="check"><span><code>ssh-keygen -lf admin_keys.pub</code> → one line per key: bits, fingerprint, comment, type. No line may say <code>PRIVATE KEY</code>.</span></div>
       <div class="grid-2">
         <div class="mini-card"><strong>What the script checks before installing it</strong>It refuses a file that contains a private key (<code>-----BEGIN … PRIVATE KEY-----</code>); that key counts as exposed and has to be replaced. It counts the key lines and compares them with what <code>ssh-keygen</code> recognises, because <code>ssh-keygen</code> skips a broken line without any error (tested). Before a changed list replaces the old one, the old one is kept in <code>/var/log/server-baseline/</code>, so the change is on record.</div>
         <div class="mini-card"><strong>Habits that keep the list short</strong>One key per workstation or hardware token, so a lost laptop means deleting one line. Ed25519, or <code>ed25519-sk</code> on a token; RSA only with 3072 bits or more, and no DSA (the audit warns, U9). Review the list when someone leaves or a machine is retired, and keep it under version control next to the script.</div>
       </div>
 
+      <h3>A2 · Copy the public key to the server</h3>
+      <p>A new VPS usually gives you root with a password. This is the last time you use it.</p>
       <div class="code-block">
-        <div class="code-title"><span>A2 · Copy the public key to the server (the last use of the root password)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ssh-copy-id -i ~/.ssh/id_ed25519_genesis.pub root@203.0.113.10
-# custom port:
-# ssh-copy-id -i ~/.ssh/id_ed25519_genesis.pub -p 2222 root@203.0.113.10
+        <div class="code-title"><span>A2 · Copy the public key (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh-copy-id -i ~/.ssh/id_ed25519_genesis.pub root@"$SERVER_IP"
 
-# Windows PowerShell (no ssh-copy-id):
-# type $env:USERPROFILE\.ssh\id_ed25519_genesis.pub | ssh root@203.0.113.10 "umask 077; mkdir -p ~/.ssh &amp;&amp; cat &gt;&gt; ~/.ssh/authorized_keys"</code></pre>
+# Windows PowerShell has no ssh-copy-id (set $SERVER_IP there too):
+# type $env:USERPROFILE\.ssh\id_ed25519_genesis.pub | ssh root@$SERVER_IP "umask 077; mkdir -p ~/.ssh &amp;&amp; cat &gt;&gt; ~/.ssh/authorized_keys"</code></pre>
       </div>
+      <div class="check"><span>it ends with <code>Number of key(s) added: 1</code>.</span></div>
 
+      <h3>A3 · Test the key, in a NEW terminal</h3>
+      <p>Keep the old terminal open until the new one works: the most important habit in server administration. In the new terminal, paste your two values from the top of this section first.</p>
       <div class="code-block">
-        <div class="code-title"><span>A3 · Test in a NEW terminal (keep the old one open)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ssh -i ~/.ssh/id_ed25519_genesis -o PasswordAuthentication=no root@203.0.113.10</code></pre>
+        <div class="code-title"><span>A3 · Test (workstation, new terminal)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh -i ~/.ssh/id_ed25519_genesis -o PasswordAuthentication=no root@"$SERVER_IP" true &amp;&amp; echo "key login OK"</code></pre>
       </div>
+      <div class="check"><span>it prints <code>key login OK</code> and never asks for a password.</span></div>
 
+      <h3>A4 · Two short names, written for you</h3>
+      <p>Two entries in <code>~/.ssh/config</code> save typing from here on. <code>genesis-val-root</code> logs in as root; it works only until section 13 closes root login. <code>genesis-val</code> logs in as your admin account, from then on. The snippet puts them at the <em>top</em> of the file: ssh uses the first entry that matches, so they also win over an older <code>genesis-val</code> entry you may have. Run it twice and nothing is added twice.</p>
       <div class="code-block">
-        <div class="code-title"><span>A4 · ~/.ssh/config on the workstation (after phase 1: User joe)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>Host genesis-val
-    HostName 203.0.113.10
+        <div class="code-title"><span>A4 · Write the two entries (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>touch ~/.ssh/config                  # creates it if you have none yet
+if ! grep -qx 'Host genesis-val-root' ~/.ssh/config; then
+  { cat &lt;&lt;EOF
+Host genesis-val-root
+    HostName $SERVER_IP
     User root
+    IdentityFile ~/.ssh/id_ed25519_genesis
+    IdentitiesOnly yes
+
+Host genesis-val
+    HostName $SERVER_IP
+    User $ADMIN
     Port 22
     IdentityFile ~/.ssh/id_ed25519_genesis
     IdentitiesOnly yes
-    ServerAliveInterval 30</code></pre>
-      </div>
+    ServerAliveInterval 30
 
+EOF
+    cat ~/.ssh/config; } &gt; ~/.ssh/config.new &amp;&amp; mv ~/.ssh/config.new ~/.ssh/config &amp;&amp; chmod 600 ~/.ssh/config
+fi</code></pre>
+      </div>
+      <div class="check"><span><code>ssh -G genesis-val | grep -E '^(hostname|user|port) '</code> → your server's IP, your admin name, and 22.</span></div>
+
+      <h3 id="a5">A5 · Your settings, then ship the script and run it</h3>
+      <p>First the settings file, written from your admin name. Then copy three files to the server, make sure the script arrived unchanged, and run it.</p>
       <div class="code-block">
-        <div class="code-title"><span>A5 · Ship the script, check it arrived unchanged, run it</span><button class="copy-btn">Copy</button></div>
-        <pre><code>sha256sum server-setup.sh                          # note the value
-scp server-setup.sh admin_keys.pub genesis-val:/root/
-ssh genesis-val 'sha256sum /root/server-setup.sh'  # must be the same value
-ssh genesis-val 'bash /root/server-setup.sh'       # logs itself to /var/log/server-baseline/
-
-# phase 2, as your admin user (-t lets sudo ask for your password):
-# ssh -t genesis-val 'sudo bash /root/server-setup.sh'</code></pre>
+        <div class="code-title"><span>A5 · 1. The settings file (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>printf 'ADMIN_USER="%s"\nADMIN_KEYS_FILE="/root/admin_keys.pub"\n' "$ADMIN" &gt; server-setup.conf
+cat server-setup.conf</code></pre>
       </div>
-      <p>The checksum matters twice: it proves the file was not changed on the way, and the audit report records the same value, so the evidence shows exactly which version of the script produced it.</p>
+      <div class="check"><span>two lines: <code>ADMIN_USER="jo"</code> with your admin name, and <code>ADMIN_KEYS_FILE="/root/admin_keys.pub"</code>.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>A5 · 2. Copy, and check it arrived unchanged (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>sha256sum server-setup.sh                                  # note the value
+scp server-setup.sh server-setup.conf admin_keys.pub genesis-val-root:/root/
+ssh genesis-val-root 'sha256sum /root/server-setup.sh'</code></pre>
+      </div>
+      <div class="check"><span>the same value twice.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>A5 · 3. Run it (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh -t genesis-val-root 'bash /root/server-setup.sh'      # -t lets it ask for a password</code></pre>
+      </div>
+      <div class="check"><span>it asks you once to choose your admin's sudo password (and to type it again), works for a few minutes, and ends with <code>==&gt; ONE MORE STEP, before HH:MM</code>.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>A5 · 4. Confirm, from a NEW terminal, within 15 minutes (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh -t genesis-val 'sudo bash /root/server-setup.sh --confirm'</code></pre>
+      </div>
+      <div class="check"><span>sudo asks for the password you just chose, then <code>confirmed by jo</code>. Now <code>ssh genesis-val-root true</code> → <code>Permission denied (publickey)</code>: root login is closed.</span></div>
+      <p>The checksum matters twice: it proves the file was not changed on the way, and the audit report records the same value, so the evidence shows exactly which version of the script produced it. What the confirm step protects you from is in <a href="#lockdown">section 13</a>.</p>
 
       <div class="callout">
         <strong>Server-to-server keys (backup host pulling from the validator)</strong>
-        <p>Generate a separate key <em>on the backup host</em>, without a passphrase because it runs unattended, and fence it in on the target's <code>authorized_keys</code>: <code>from="198.51.100.7",no-agent-forwarding,no-port-forwarding,no-pty ssh-ed25519 AAAA… backup@host</code>. A stolen backup key then only works from that one IP and cannot open tunnels. After phase 2, the account that key logs in to must also be in the <code>sshusers</code> group: <code>usermod -aG sshusers &lt;account&gt;</code>.</p>
+        <p>Generate a separate key <em>on the backup host</em>, without a passphrase because it runs unattended, and fence it in on the target's <code>authorized_keys</code>: <code>from="198.51.100.7",no-agent-forwarding,no-port-forwarding,no-pty ssh-ed25519 AAAA… backup@host</code>. A stolen backup key then only works from that one IP and cannot open tunnels. Since section 13 lets only the group <code>sshusers</code> log in, the account that key logs in to must be in it: <code>usermod -aG sshusers &lt;account&gt;</code>.</p>
       </div>
     </section>
 
@@ -817,8 +924,9 @@ apt-get install -y htop curl git nano jq ca-certificates gnupg sudo
 apt-get install -y chrony &amp;&amp; systemctl enable --now chrony
 apt-get install -y unattended-upgrades apt-listchanges</code></pre>
       </div>
+      <div class="check"><span>after the run, <code>chronyc tracking | grep Leap</code> → <code>Leap status     : Normal</code>: the clock is synchronised (audit A6).</span></div>
       <div class="grid-2">
-        <div class="mini-card"><strong>full-upgrade, not upgrade</strong>A Debian kernel security fix often arrives as a <em>new</em> package (<code>linux-image-6.x.y-NN-amd64</code>). <code>apt-get upgrade</code> never installs new packages, so it would keep that fix back forever. <code>--force-confold</code> keeps your edited config files instead of stopping to ask.</div>
+        <div class="mini-card"><strong>full-upgrade, not upgrade</strong>A Debian kernel security fix often arrives as a <em>new</em> package (<code>linux-image-6.x.y-NN-amd64</code>, or <code>-arm64</code>). <code>apt-get upgrade</code> never installs new packages, so it would keep that fix back forever. <code>--force-confold</code> keeps your edited config files instead of stopping to ask.</div>
         <div class="mini-card"><strong>chrony</strong>Consensus nodes and log evidence both need an accurate clock. chrony replaces systemd-timesyncd. The audit (A6) checks that the clock is synchronised.</div>
       </div>
       <div class="table-wrap">
@@ -844,6 +952,7 @@ Unattended-Upgrade::SyslogEnable "true";
 // Also patch nginx from nginx.org automatically (restarts nginx for a moment):
 // Unattended-Upgrade::Origins-Pattern:: "origin=nginx,codename=${distro_codename}";</code></pre>
       </div>
+      <div class="check"><span><code>apt-config dump APT::Periodic::Unattended-Upgrade</code> → <code>APT::Periodic::Unattended-Upgrade "1";</code> (audit A4).</span></div>
       <div class="callout">
         <strong>Rebooting a validator</strong>
         <p>A validator misses blocks while it reboots. Know your margin first: <code>genesisd query slashing params</code> shows how many blocks of a window it may miss before it is jailed. Never reboot during a scheduled upgrade halt.</p>
@@ -862,6 +971,7 @@ Unattended-Upgrade::SyslogEnable "true";
       </p>
 
       <h3>3.1 · The steps, as published by nginx.org</h3>
+      <p>The script does all of this for you (B2), with the stricter checks from 3.3 and 3.4. The steps are here so you can see what it does, and for a host without the script.</p>
       <div class="code-block">
         <div class="code-title"><span>Prerequisites</span><button class="copy-btn">Copy</button></div>
         <pre><code>sudo apt install curl gnupg2 ca-certificates lsb-release debian-archive-keyring</code></pre>
@@ -906,6 +1016,7 @@ https://nginx.org/packages/debian `lsb_release -cs` nginx" \
         <pre><code>sudo apt update
 sudo apt install nginx</code></pre>
       </div>
+      <div class="check"><span><code>nginx -v</code> → <code>nginx version: nginx/1.30.…</code> on the stable line, or <code>1.31.…</code> on mainline.</span></div>
 
       <h3>3.2 · What each piece protects against</h3>
       <div class="grid-3">
@@ -976,14 +1087,20 @@ Pin-Priority: 100</code></pre>
       </div>
 
       <div class="code-block">
-        <div class="code-title"><span>Verify, then add certificates</span><button class="copy-btn">Copy</button></div>
+        <div class="code-title"><span>Verify nginx (root shell)</span><button class="copy-btn">Copy</button></div>
         <pre><code>apt-cache policy nginx        # Candidate from https://nginx.org/packages/…, priority 900 (audit N3)
 nginx -v &amp;&amp; nginx -t
-curl -sI -H 'Host: nobody.example' http://127.0.0.1/   # "Empty reply from server" = catch-all works
+curl -sSI -H 'Host: nobody.example' http://127.0.0.1/</code></pre>
+      </div>
+      <div class="check"><span><code>nginx -t</code> → <code>syntax is ok</code> and <code>test is successful</code>. The <code>curl</code> line → <code>curl: (52) Empty reply from server</code>: a name nginx does not know gets no answer.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>Certificates for your site (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>DOMAIN=rpc.example.net        # your site's name, typed once
 apt-get install -y certbot python3-certbot-nginx
-certbot --nginx -d rpc.example.net
+certbot --nginx -d "$DOMAIN"
 certbot renew --dry-run</code></pre>
       </div>
+      <div class="check"><span>the last command ends with <code>Congratulations, all simulated renewals succeeded</code>.</span></div>
       <p>Switch to mainline by setting <span class="inline-code">NGINX_CHANNEL="mainline"</span> and re-running. The script rewrites <code>nginx.list</code>, notices the change and refreshes apt; the next upgrade moves you over.</p>
     </section>
 
@@ -1010,6 +1127,7 @@ ufw allow 443/tcp comment 'HTTPS (nginx)'
 ufw --force enable
 ufw status verbose</code></pre>
       </div>
+      <div class="check"><span>the last command shows <code>Status: active</code>, <code>Default: deny (incoming), allow (outgoing), deny (routed)</code>, your SSH port as <code>LIMIT IN</code> and 80 and 443 as <code>ALLOW IN</code>, each twice: once more with <code>(v6)</code>.</span></div>
       <div class="grid-3">
         <div class="mini-card"><strong>IPv6</strong>Every rule covers IPv4 and IPv6 only while <code>IPV6=yes</code>. Many VPSes have a public IPv6 address you never asked for. Audit F3.</div>
         <div class="mini-card"><strong><code>limit</code> instead of <code>allow</code></strong>An address that opens 6 or more SSH connections within 30 seconds is blocked for a while. Password guessers give up; you do not notice. Audit F4.</div>
@@ -1024,8 +1142,9 @@ ufw status verbose</code></pre>
 ufw allow from 198.51.100.0/24 to any port 22 proto tcp comment 'SSH admin net'
 ufw delete limit 22/tcp
 
-# custom port: see section 5.4 for the safe order</code></pre>
+# another port: see section 13.5 for the safe order</code></pre>
       </div>
+      <div class="check"><span><code>ufw status</code> lists your network on the SSH port, and the SSH port no longer has a rule for <code>Anywhere</code>.</span></div>
 
       <div class="table-wrap">
         <table class="facts">
@@ -1038,166 +1157,70 @@ ufw delete limit 22/tcp
 
       <div class="callout">
         <strong>Docker and ufw</strong>
-        <p>Rootful Docker writes its own iptables rules, so a published port such as <code>-p 8080:80</code> is reachable <em>even though ufw denies it</em>. Rootless Docker (section 10) publishes ports as ordinary user sockets, so ufw stays in charge. The audit (D1) fails while a rootful Docker daemon is enabled.</p>
+        <p>Rootful Docker writes its own iptables rules, so a published port such as <code>-p 8080:80</code> is reachable <em>even though ufw denies it</em>. Rootless Docker (section 11) publishes ports as ordinary user sockets, so ufw stays in charge. The audit (D1) fails while a rootful Docker daemon is enabled.</p>
       </div>
     </section>
 
-    <!-- ============================================================ 5 ACCOUNTS + SSH -->
+    <!-- ============================================================ 5 ACCOUNTS -->
     <section id="accounts">
       <div class="section-title">
         <div class="num">5</div>
-        <h2>Accounts and SSH, hardened in two phases</h2>
+        <h2>Your named admin account</h2>
       </div>
       <p>
-        Logging in as root works, but it leaves no trace of <em>who</em> did what, and it keeps the most powerful account reachable from the internet. The baseline therefore moves you to a <strong>named admin account</strong>: you log in with your key, and you use <code>sudo</code> with a password for root work. Every sudo command is logged with your name. Once that works, root and password logins are closed.
+        Logging in as root works, but it leaves no trace of <em>who</em> did what, and it keeps the most powerful account reachable from the internet. The script therefore creates a <strong>named admin account</strong>: you log in with your key, and you use <code>sudo</code> with a password for root work. Every sudo command is logged with your name. At the end of the same run, section 13 closes root login.
       </p>
+
       <h3 id="keys-first">5.0 · Keys first: who can log in today?</h3>
-      <p>Before any account changes, look at every key that already opens the server. A new VPS can arrive with keys you did not add yourself: one a provider's panel placed in root's <code>authorized_keys</code>, or one baked into the image by whoever built it. Run this as root; every line it prints is a key that can log in right now:</p>
+      <p>A new VPS can arrive with keys you did not add yourself: one a provider's panel placed in root's <code>authorized_keys</code>, or one baked into the image by whoever built it. Look before the run (A5 step 3). On your workstation, <code>ssh genesis-val-root</code> gives you a root shell; paste this there. Every line it prints is a key that can log in right now:</p>
       <div class="code-block">
-        <div class="code-title"><span>Every account, every key (root shell)</span><button class="copy-btn">Copy</button></div>
+        <div class="code-title"><span>5.0 · Every account, every key (root shell on the server)</span><button class="copy-btn">Copy</button></div>
         <pre><code>for f in /root/.ssh/authorized_keys* /home/*/.ssh/authorized_keys*; do
   [ -s "$f" ] &amp;&amp; { echo "== $f"; ssh-keygen -lf "$f"; }
 done
-# == /root/.ssh/authorized_keys
-# 256 SHA256:…  joe@workstation-20261201 (ED25519)
-# 2048 SHA256:…  imported-key (RSA)        ← cannot name it? delete the line
-
-ssh-keygen -lf /root/admin_keys.pub      # your reviewed list (A1b): one line per key you meant to allow</code></pre>
+ssh-keygen -lf /root/admin_keys.pub      # your reviewed list (A1b), copied in A5</code></pre>
       </div>
-      <p>Anything you cannot name goes: delete its line. Then set <code>ADMIN_KEYS_FILE="/root/admin_keys.pub"</code> in B0, and phase 1 installs exactly that list for your admin account. The audit repeats the inventory in every report, also for accounts whose home is outside <code>/home</code> (U8, for the record). It warns about DSA keys, RSA keys under 3072 bits and keys in the legacy <code>authorized_keys2</code> file (U9), and after phase 2 it checks that sshd reads <code>authorized_keys</code> only (SF).</p>
+      <div class="check"><span>every key belongs to a person and a machine you can name. The last command shows exactly the keys you put on your list. A key nobody can name: delete its line from the file it is in.</span></div>
+      <p>The audit repeats this inventory in every report, also for accounts whose home is outside <code>/home</code> (U8, for the record). It warns about DSA keys, RSA keys under 3072 bits and keys in the legacy <code>authorized_keys2</code> file (U9). After section 13, sshd reads <code>authorized_keys</code> only (SF).</p>
 
-      <p>Doing this in one go is how people lock themselves out. The script splits it in two, with a test in between:</p>
-
-      <div class="timeline">
-        <div class="timeline-item"><strong>Phase 1 · <code>ADMIN_USER="joe"</code> and <code>ADMIN_KEYS_FILE</code>, run the script as root</strong><p>Creates <code>joe</code>, adds it to the groups <code>sudo</code> and <code>sshusers</code>, installs your reviewed key list (or, without <code>ADMIN_KEYS_FILE</code>, a copy of root's <code>authorized_keys</code>) and prints every key it allowed. Then it sets up password rules, sudo logging and the login banner. SSH itself is not touched yet.</p></div>
-        <div class="timeline-item"><strong>Give the account a password, for sudo</strong><p><code>passwd joe</code>, at least 14 characters from 3 character classes. The key is for logging in, the password only for sudo.</p></div>
-        <div class="timeline-item"><strong>Test, in a NEW terminal</strong><p><code>ssh joe@genesis-val</code>, then <code>sudo -v</code>. Both must work. Keep the root session open until they do.</p></div>
-        <div class="timeline-item"><strong>Phase 2 · <code>HARDEN_SSH="yes"</code>, run the script again</strong><p><code>sudo bash /root/server-setup.sh</code>. Root and password logins close, the audit at the end should show no FAIL for SSH. Test once more in a new terminal.</p></div>
-      </div>
-
-      <div class="code-block">
-        <div class="code-title"><span>The whole sequence</span><button class="copy-btn">Copy</button></div>
-        <pre><code># phase 1 (as root): in B0 set ADMIN_USER="joe" and ADMIN_KEYS_FILE="/root/admin_keys.pub", then
-bash /root/server-setup.sh
-passwd joe
-
-# test from the workstation, NEW terminal:
-#   ssh -i ~/.ssh/id_ed25519_genesis joe@203.0.113.10   then   sudo -v
-
-# phase 2 (as joe): set HARDEN_SSH="yes" in B0, then
-sudo nano /root/server-setup.sh
-sudo bash /root/server-setup.sh
-#   from the workstation in one go:  ssh -t genesis-val 'sudo bash /root/server-setup.sh'
-#   (-t gives sudo a terminal to ask for your password)</code></pre>
-      </div>
-
-      <h3>5.1 · What phase 1 configures</h3>
+      <h3>5.1 · What the run sets up for you</h3>
       <div class="table-wrap">
         <table class="facts">
-          <tr><th>Admin account</th><td>Groups <code>sudo</code> (root work) and <code>sshusers</code> (may log in after phase 2).</td></tr>
-          <tr><th>Key list</th><td>With <code>ADMIN_KEYS_FILE</code>: your reviewed list becomes the account's <code>authorized_keys</code>, mode 600, after the checks in <a href="#key-list">A1b</a>. A changed list replaces the old one, which is kept in <code>/var/log/server-baseline/</code>. Without it: root's keys are copied, only if the account has none yet. Either way the run prints every key that can now log in as the admin.</td></tr>
+          <tr><th>Admin account</th><td>Created with the name from your settings (<code>ADMIN_USER</code>), a home folder and bash. Groups <code>sudo</code> (root work) and <code>sshusers</code> (may log in after section 13).</td></tr>
+          <tr><th>Key list</th><td>Your reviewed list (<code>ADMIN_KEYS_FILE</code>, A1b) becomes the account's <code>authorized_keys</code>, mode 600, after the checks in <a href="#key-list">A1b</a>. A changed list replaces the old one, which is kept in <code>/var/log/server-baseline/</code>. Without a list, root's keys are copied, only if the account has none yet. Either way the run prints every key that can now log in as the admin.</td></tr>
+          <tr><th>Sudo password</th><td>Asked once, on your terminal, while the account has none. That is why A5 starts the run with <code>ssh -t</code>. The password is never logged and only sudo asks for it: SSH does not accept passwords after section 13.</td></tr>
           <tr><th>Password rules</th><td><code>/etc/security/pwquality.conf.d/50-server-baseline.conf</code>: <code>minlen = 14</code>, <code>minclass = 3</code>, dictionary check, also enforced when root sets a password.</td></tr>
           <tr><th>sudo</th><td><code>Defaults use_pty</code> (a hijacked command cannot type into your terminal) and <code>Defaults logfile="/var/log/sudo.log"</code>, rotated weekly, a year kept. The snippet is checked with <code>visudo -c</code> first, because a broken sudoers file disables sudo.</td></tr>
-          <tr><th>Login banner</th><td><code>/etc/issue</code> and <code>/etc/issue.net</code> carry a short legal notice and no OS details. SSH shows it after phase 2.</td></tr>
+          <tr><th>Login banner</th><td><code>/etc/issue</code> and <code>/etc/issue.net</code> carry a short legal notice and no OS details. SSH shows it after section 13.</td></tr>
         </table>
       </div>
 
-      <h3 id="phase2">5.2 · Phase 2: the SSH drop-in</h3>
-      <p>
-        The script writes one file, <code>/etc/ssh/sshd_config.d/10-server-baseline.conf</code>. Debian reads the files in <code>sshd_config.d/</code> at the <em>top</em> of <code>sshd_config</code>, and for sshd the <em>first</em> value of a setting wins, so these lines beat anything later, such as a cloud provider's own drop-in. Two exceptions add up instead: <code>Port</code> and <code>ListenAddress</code>. If <code>sshd_config</code> itself has an uncommented <code>Port 22</code>, sshd listens on 22 and on your <code>SSH_PORT</code>; <code>sshd -T | grep ^port</code> shows what is really in effect.
-      </p>
+      <h3>5.2 · What you see during the run</h3>
+      <p>The password prompt shows nothing while you type: no dots, no stars. That is normal. Type the password, press Enter, type it again.</p>
       <div class="code-block">
-        <div class="code-title"><span>/etc/ssh/sshd_config.d/10-server-baseline.conf (mode 600)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>Port 22
-PermitRootLogin no                 # "prohibit-password" while the admin account is not ready
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitEmptyPasswords no
-PubkeyAuthentication yes
-AuthorizedKeysFile .ssh/authorized_keys   # not the legacy authorized_keys2
-HostbasedAuthentication no
-IgnoreRhosts yes
-PermitUserEnvironment no
-GSSAPIAuthentication no
-DisableForwarding yes              # no X11, agent or TCP forwarding
-MaxAuthTries 3
-MaxSessions 10
-MaxStartups 10:30:60
-LoginGraceTime 30
-ClientAliveInterval 300
-ClientAliveCountMax 3
-LogLevel VERBOSE                   # logs which key was used for every login
-Banner /etc/issue.net
-AllowGroups sshusers               # only members may log in
-KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,…,curve25519-sha256,…
-Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,…
-MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com</code></pre>
-      </div>
-      <div class="grid-2">
-        <div class="mini-card"><strong>Algorithm lists that fit the installed OpenSSH</strong>The script builds the three lists from what <code>ssh -Q</code> reports, keeping only modern choices in a fixed order. Debian 12 ships OpenSSH 9.2, Debian 13 ships 10.0, which adds the post-quantum hybrid <code>mlkem768x25519-sha256</code>. Tested on both: Debian's defaults still offer <code>hmac-sha1</code> and <code>umac-64</code> MACs; the drop-in removes them.</div>
-        <div class="mini-card"><strong>Lockout guards</strong>No account with a key: no hardening at all. Admin account not ready (no key, no password, or missing group): root keeps key-only login and the audit shows FAIL until you finish phase 1. Accounts that have keys but are not in <code>sshusers</code> are named, with the command to add them, and so are keys in a legacy <code>authorized_keys2</code>, which the drop-in stops reading. If <code>sshd -t</code> rejects the file, the previous one is restored. sshd is reloaded, not restarted, so open sessions stay.</div>
-      </div>
+        <div class="code-title"><span>B4 in the run's output (your name and key)</span></div>
+        <pre><code>==&gt; B4. Accounts, sudo, password quality, login banner
+created user jo
+installed 1 key(s) from /root/admin_keys.pub for jo
+SSH keys that can log in as jo:
+  256 SHA256:…  jo@laptop-20261204 (ED25519)
 
-      <h3>5.3 · Tunnels for one user</h3>
-      <p><code>DisableForwarding yes</code> also blocks <code>ssh -L</code>, which is handy for reaching the RPC on <code>127.0.0.1:26657</code> from your workstation. Allow local forwarding for the admin only with a <code>Match</code> block at the end of the drop-in. Tested on both Debian versions: <code>joe</code> gets local forwarding, every other account none.</p>
-      <div class="code-block">
-        <div class="code-title"><span>End of 10-server-baseline.conf (commented out in the file)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>Match User joe
-    DisableForwarding no
-    AllowTcpForwarding local
-    X11Forwarding no
-    AllowAgentForwarding no
-    AllowStreamLocalForwarding no
-
-# then:   sshd -t &amp;&amp; systemctl reload ssh
-# use:    ssh -L 26657:127.0.0.1:26657 genesis-val   →   curl localhost:26657/status</code></pre>
+Choose a sudo password for jo: 14 or more characters, 3 kinds of a-z, A-Z, 0-9, symbols.
+Only sudo asks for it. SSH logins use your key.
+New password:
+Retype new password:
+passwd: password updated successfully</code></pre>
       </div>
-
-      <h3>5.4 · Changing the SSH port, safely</h3>
-      <ol class="rules">
-        <li>Set <code>SSH_PORT="2222"</code> and run the script. ufw now allows 2222 <em>and</em> 22, because sshd still listens on 22 when the rule is written.</li>
-        <li>Log in on 2222 in a new terminal: <code>ssh -p 2222 genesis-val</code>.</li>
-        <li>Only then remove the old rule: <code>ufw delete limit 22/tcp</code>, and change <code>Port</code> in <code>~/.ssh/config</code>.</li>
-      </ol>
-      <p>Undo the whole SSH part: delete <code>10-server-baseline.conf</code> and run <code>systemctl reload ssh</code>, from the provider's web console if you are locked out. On Debian the service is called <code>ssh</code>, not <code>sshd</code>.</p>
-
-      <h3 id="by-hand">5.5 · The minimum by hand, without the script</h3>
-      <p>On a host where you cannot run the script yet, three blocks give you the core of both phases: a named admin account with your reviewed keys, a test, then key-only SSH without root. Copy <code>admin_keys.pub</code> to <code>/root/</code> first (A5), then paste the blocks into a root shell one at a time. Step 3 uses the script's own file name, so a later phase 2 replaces it with the full drop-in from 5.2 instead of leaving two files that disagree.</p>
-      <div class="code-block">
-        <div class="code-title"><span>1 · Admin account with the reviewed keys (root shell)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ADMIN=jo
-adduser --disabled-password --gecos '' "$ADMIN"
-apt-get update &amp;&amp; apt-get install -y sudo
-groupadd -f sshusers &amp;&amp; usermod -aG sudo,sshusers "$ADMIN"
-install -d -m 700 -o "$ADMIN" -g "$ADMIN" /home/"$ADMIN"/.ssh
-install -m 600 -o "$ADMIN" -g "$ADMIN" /root/admin_keys.pub /home/"$ADMIN"/.ssh/authorized_keys
-passwd "$ADMIN"                 # for sudo only: SSH will not accept passwords</code></pre>
+      <div class="check"><span>the key lines match your <code>admin_keys.pub</code>, and the last line says <code>password updated successfully</code>. After the run and the confirm step, <code>ssh genesis-val 'id -nG'</code> → <code>jo sudo sshusers</code> (with your admin name).</span></div>
+      <div class="callout">
+        <strong>Ran without <code>-t</code>, or the password was refused?</strong>
+        <p>Then the account has no sudo password yet. The run says so, and keeps root's <em>key</em> login open, so you cannot lock yourself out. The audit then shows <code>FAIL S2 root login off</code> with what is missing. Set the password, then run A5 step 3 again: the second run finishes the job.</p>
       </div>
       <div class="code-block">
-        <div class="code-title"><span>2 · Test in a NEW terminal (workstation), keep the root session open</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ssh jo@203.0.113.10        # then:  sudo -v</code></pre>
+        <div class="code-title"><span>Set the sudo password later (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh -t genesis-val-root "passwd ${ADMIN:?first paste your two values from the top of section 1}"</code></pre>
       </div>
-      <div class="code-block">
-        <div class="code-title"><span>3 · Only then: key-only SSH, no root login (root shell)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>( umask 077; printf '%s\n' 'PermitRootLogin no' 'PasswordAuthentication no' \
-    'KbdInteractiveAuthentication no' 'AuthorizedKeysFile .ssh/authorized_keys' \
-    &gt; /etc/ssh/sshd_config.d/10-server-baseline.conf )
-if sshd -t; then systemctl reload ssh
-else rm -f /etc/ssh/sshd_config.d/10-server-baseline.conf; echo "sshd rejected it; file removed"; fi</code></pre>
-      </div>
-      <p>Why it differs from the short version you may have seen:</p>
-      <div class="table-wrap">
-        <table class="facts">
-          <tr><th><code>passwd</code> last</th><td><code>passwd</code> reads the new password from the terminal and throws away input that is already waiting. Lines pasted after it are swallowed as the password or lost, so the rest of the block would silently not run.</td></tr>
-          <tr><th>Reviewed list</th><td><code>/root/admin_keys.pub</code> instead of root's <code>authorized_keys</code>, because root's file may hold keys nobody chose (5.0).</td></tr>
-          <tr><th><code>sshusers</code></th><td>The script's phase 2 lets only this group log in (<code>AllowGroups</code>). Joining it now means the account keeps working when SSH is hardened later.</td></tr>
-          <tr><th>Test first</th><td>A typo in step 1 plus a closed root login is a lockout. Step 3 waits until step 2 works.</td></tr>
-          <tr><th><code>umask 077</code></th><td>The drop-in is created mode 600, root only, like the script's (audit check SE).</td></tr>
-          <tr><th><code>AuthorizedKeysFile</code></th><td>Debian's sshd also reads <code>authorized_keys2</code> by default, a second key file that nobody reviews. This line turns it off (SF).</td></tr>
-          <tr><th>Rollback</th><td><code>sshd -t &amp;&amp; systemctl reload ssh</code> alone leaves a rejected file in place, and sshd will not start with it at the next reboot. Removing it keeps the old, working configuration.</td></tr>
-        </table>
-      </div>
-      <p>Tested on Debian 12 and 13: the account gets exactly the reviewed keys, <code>sshd -T</code> shows the four settings in effect, and a file with an invalid line is removed again. Step 3 is the short version of phase 2, so the audit keeps flagging what it leaves out, for example the weak MACs Debian still allows (S7), MaxAuthTries (S5) and AllowGroups (SB), until the script's own phase 2 has run.</p>
+      <div class="check"><span>it asks for the new password twice and ends with <code>passwd: password updated successfully</code>. Then A5 step 3 again. (<code>${ADMIN:?…}</code> stops the command if this terminal does not know your admin name yet, so it can never change root's password by mistake.)</span></div>
     </section>
 
     <!-- ============================================================ 6 LOGGING + KERNEL -->
@@ -1206,11 +1229,17 @@ else rm -f /etc/ssh/sshd_config.d/10-server-baseline.conf; echo "sshd rejected i
         <div class="num">6</div>
         <h2>Logging and kernel hardening</h2>
       </div>
-      <h3>6.1 · Logs that survive a reboot (B6)</h3>
-      <p>journald keeps its logs on disk (<code>Storage=persistent</code>), capped at 2 GB. <code>genesisd</code> logs a lot: if 2 GB covers too few days, lower the node's <code>log_level</code> or ship logs to a central server. Together with <code>/var/log/sudo.log</code> and <code>LogLevel VERBOSE</code> in sshd, you can answer "who logged in with which key, and what did they run as root".</p>
+      <h3>6.1 · Logs that survive a reboot (B5)</h3>
+      <p>journald keeps its logs on disk (<code>Storage=persistent</code>), capped at 2 GB. <code>genesisd</code> logs a lot: if 2 GB covers too few days, lower the node's <code>log_level</code> or ship logs to a central server. Together with <code>/var/log/sudo.log</code> (section 5) and <code>LogLevel VERBOSE</code> in sshd (section 13), you can answer "who logged in with which key, and what did they run as root".</p>
+      <div class="code-block">
+        <div class="code-title"><span>6.1 · Look at the two logs (on the server, as your admin)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>sudo ls /var/log/journal                 # the journal on disk
+sudo tail -n 3 /var/log/sudo.log         # the last sudo commands, with your name</code></pre>
+      </div>
+      <div class="check"><span>the first command shows one folder with a long hex name. The second shows lines with your admin name and <code>COMMAND=</code>, including the <code>ls</code> you just ran.</span></div>
 
-      <h3>6.2 · Kernel and network settings (B7)</h3>
-      <p>One list in the script drives both <code>/etc/sysctl.d/60-server-baseline.conf</code> and the audit check K1, so the two can never disagree.</p>
+      <h3>6.2 · Kernel and network settings (B6)</h3>
+      <p>One list in the script drives both <code>/etc/sysctl.d/60-server-baseline.conf</code> and the audit check K1, so the two can never disagree. The same settings apply on amd64 and arm64.</p>
       <div class="table-wrap">
         <table class="facts">
           <tr><th>No routing</th><td><code>ip_forward=0</code>, IPv6 <code>forwarding=0</code>, no ICMP redirects sent or accepted, no source routing. This host is an endpoint. Rootful Docker or Kubernetes would need forwarding; rootless Docker does not.</td></tr>
@@ -1220,44 +1249,115 @@ else rm -f /etc/ssh/sshd_config.d/10-server-baseline.conf; echo "sshd rejected i
           <tr><th>No core dumps</th><td><code>fs.suid_dumpable=0</code> and <code>* hard core 0</code>: a crashing process cannot write its memory, which may hold keys, to disk.</td></tr>
         </table>
       </div>
+      <div class="code-block">
+        <div class="code-title"><span>6.2 · Spot-check three of them (on the server)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>sysctl net.ipv4.tcp_syncookies net.ipv4.ip_forward fs.suid_dumpable</code></pre>
+      </div>
+      <div class="check"><span><code>net.ipv4.tcp_syncookies = 1</code>, <code>net.ipv4.ip_forward = 0</code>, <code>fs.suid_dumpable = 0</code>. The audit checks all 25 (K1).</span></div>
       <div class="callout">
         <strong>One deliberate deviation</strong>
         <p>CIS also switches off IPv6 router advertisements (<code>accept_ra=0</code>). Many VPS providers configure IPv6 through them, so turning them off can silently cut the server's IPv6. The script leaves them on; check with your provider before changing that.</p>
       </div>
 
       <h3>6.3 · Optional: auditd and AIDE <span class="step-tag day">commented out</span></h3>
-      <p>Two tools the audit reports as WARN until you add them. <strong>auditd</strong> (CIS Level 2) keeps a tamper-evident record of who touched what, for example the validator key. <strong>AIDE</strong> stores checksums of system files and reports every change once a day. CIS lists it in Level 1; it stays optional here because on a node whose data changes every block it needs tuning first, or it produces daily noise.</p>
-      <div class="grid-2">
-        <div class="code-block">
-          <div class="code-title"><span>auditd (paste as root)</span><button class="copy-btn">Copy</button></div>
-          <pre><code>apt-get install -y auditd
+      <p>Two tools the audit reports as WARN until you add them. <strong>auditd</strong> (CIS Level 2) keeps a tamper-evident record of who touched what, for example the validator key. <strong>AIDE</strong> stores checksums of system files and reports every change once a day. CIS lists it in Level 1; it stays optional here because on a node whose data changes every block it needs tuning first, or it produces daily noise. Both blocks find the node's folders themselves, so there is no path to type. Paste them into a root shell (<code>sudo -i</code>).</p>
+      <div class="code-block">
+        <div class="code-title"><span>6.3 · auditd (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>apt-get install -y auditd
 tee /etc/audit/rules.d/50-server-baseline.rules &gt;/dev/null &lt;&lt;'EOF'
 -w /etc/passwd -p wa -k identity
+-w /etc/group -p wa -k identity
 -w /etc/shadow -p wa -k identity
+-w /etc/sudoers -p wa -k sudoers
 -w /etc/sudoers.d/ -p wa -k sudoers
+-w /etc/ssh/sshd_config -p wa -k sshd
 -w /etc/ssh/sshd_config.d/ -p wa -k sshd
 -a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time-change
--w /home/joe/.genesis/config/priv_validator_key.json -p rwa -k validator-key
 EOF
-augenrules --load &amp;&amp; systemctl enable --now auditd
-ausearch -k validator-key -i | tail</code></pre>
-        </div>
-        <div class="code-block">
-          <div class="code-title"><span>AIDE (paste as root)</span><button class="copy-btn">Copy</button></div>
-          <pre><code>apt-get install -y aide aide-common
-# chain data changes every block: leave it out
-echo '!/home/joe/.genesis/data' &gt; /etc/aide/aide.conf.d/99_genesis_data
-aideinit                          # first database, takes a while
-cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db
-# a daily timer (dailyaidecheck) reports differences</code></pre>
-        </div>
+# the validator key of every node on this server, found for you:
+for k in /root/.*/config/priv_validator_key.json /home/*/.*/config/priv_validator_key.json; do
+  [ -f "$k" ] &amp;&amp; echo "-w $k -p rwa -k validator-key"
+done &gt;&gt; /etc/audit/rules.d/50-server-baseline.rules
+augenrules --load &amp;&amp; systemctl enable --now auditd</code></pre>
+      </div>
+      <div class="check"><span><code>auditctl -l | grep validator-key</code> → one line per node key on this server (none yet on a fresh server: run the loop again once the node exists). Later, <code>ausearch -k validator-key -i | tail</code> shows who touched the key, and when.</span></div>
+      <p><code>arch=b64</code> means the 64-bit system calls, which is right on amd64 and arm64 alike.</p>
+      <div class="code-block">
+        <div class="code-title"><span>6.3 · AIDE (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>apt-get install -y aide aide-common
+# chain data changes every block: leave out the data folder of every node, found for you
+for d in /root/.*/data /home/*/.*/data; do
+  [ -f "${d%/data}/config/genesis.json" ] &amp;&amp; echo "!$d"
+done &gt; /etc/aide/aide.conf.d/99_node_data
+aideinit                                  # first database: takes a while
+cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db</code></pre>
+      </div>
+      <div class="check"><span><code>cat /etc/aide/aide.conf.d/99_node_data</code> → one <code>!/…/data</code> line per node. A daily timer (dailyaidecheck) then reports the differences.</span></div>
+    </section>
+
+    <!-- ============================================================ 7 GO -->
+    <section id="go">
+      <div class="section-title">
+        <div class="num">7</div>
+        <h2>Go from go.dev <span class="step-tag now">active</span></h2>
+      </div>
+      <p>
+        <code>genesisd</code> is built from source with Go, and each chain release accepts only certain Go versions: v1.6.2.1 builds with Go 1.23.12 to 1.25.x. Debian's own <code>golang</code> package does not fit (Debian 12 ships Go 1.19), so the script installs the official build from go.dev. It does so as step 7, before anything needs it: building the node, or the upgrade guide, can count on <code>go</code> being there, in a version you chose.
+      </p>
+
+      <div class="flow">
+        <div class="flow-step"><div class="flow-icon">🧭</div><div><strong>1 · Pick the file for this machine</strong><span><code>go1.24.13.linux-amd64.tar.gz</code> on an Intel or AMD server, <code>…linux-arm64…</code> on an ARM server (Ampere, Graviton). The script reads the machine type at the start and stops with a clear message on anything else.</span></div></div>
+        <div class="flow-step"><div class="flow-icon">🔏</div><div><strong>2 · Download it and compare its checksum</strong><span>with the SHA-256 that go.dev publishes for exactly that file. A pin in your settings (<code>GO_SHA256_AMD64</code> or <code>GO_SHA256_ARM64</code>) must match too. Any difference: nothing is installed.</span></div></div>
+        <div class="flow-step"><div class="flow-icon">📂</div><div><strong>3 · Unpack beside, then swap in one move</strong><span>into a fresh folder, then that folder becomes <code>/usr/local/go</code>. Unpacking over an old <code>/usr/local/go</code> would mix two versions' files.</span></div></div>
+        <div class="flow-step"><div class="flow-icon">🛣️</div><div><strong>4 · On every login's PATH</strong><span><code>/etc/profile.d/golang.sh</code> adds <code>/usr/local/go/bin</code> (the <code>go</code> command) and <code>$HOME/go/bin</code> (what <code>make install</code> builds, such as <code>genesisd</code>) for every account: your admin, the node's user, root.</span></div></div>
+      </div>
+      <div class="code-block">
+        <div class="code-title"><span>B7 in the run's output (amd64 shown)</span></div>
+        <pre><code>==&gt; B7. Go 1.24.13 for linux-amd64
+verified:  go1.24.13.linux-amd64.tar.gz  sha256 …
+           to pin it, add to server-setup.conf:  GO_SHA256_AMD64="…"
+installed: /usr/local/go (go1.24.13; before: no Go)
+written:   /etc/profile.d/golang.sh
+check, as jo in a new login shell: go version go1.24.13 linux/amd64</code></pre>
+      </div>
+      <div class="check"><span>the last line names your Go version and your machine: <code>linux/amd64</code>, or <code>linux/arm64</code> on an ARM server. Later, in any new login: <code>go version</code> → the same line. The audit checks it every run (G1).</span></div>
+      <p>Running the script again downloads nothing while <code>/usr/local/go</code> already holds <code>GO_VERSION</code>.</p>
+
+      <div class="grid-2">
+        <div class="mini-card"><strong>Why <code>/etc/profile.d</code>, not <code>~/.bash_profile</code></strong>One file serves every account, and it is owned by root, so nobody can quietly point <code>go</code> somewhere else. A <code>~/.bash_profile</code> has a side effect: when it exists, bash reads it <em>instead of</em> <code>~/.profile</code>, so <code>~/.bashrc</code> (your prompt, aliases, conda) is skipped at login.</div>
+        <div class="mini-card"><strong>Where the PATH does not reach</strong>Only login shells read <code>/etc/profile.d</code>. A systemd service, a cron job or <code>ssh genesis-val 'go version'</code> do not. Give those the full path: <code>/usr/local/go/bin/go</code>, or <code>/home/&lt;node user&gt;/go/bin/genesisd</code> in a service file. Build the node as its own user, not with <code>sudo</code>: sudo resets the PATH.</div>
+      </div>
+
+      <h3>7.1 · Installed Go by hand before? Tidy up once</h3>
+      <p>If an account got Go from a snippet that wrote a PATH line into <code>~/.bash_profile</code>, remove that line, as that user. The file goes too if nothing else is left in it, so <code>~/.profile</code> and <code>~/.bashrc</code> work again.</p>
+      <div class="code-block">
+        <div class="code-title"><span>7.1 · As the user who had the PATH line (for example the node's user)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>sed -i '\#/usr/local/go/bin#d' ~/.bash_profile 2&gt;/dev/null   # the old Go PATH line
+[ -s ~/.bash_profile ] || rm -f ~/.bash_profile            # empty now? then it goes
+bash -lc 'command -v go'</code></pre>
+      </div>
+      <div class="check"><span>the last command prints <code>/usr/local/go/bin/go</code>: Go now comes from the script's file. Log out and in again to load the tidied profile.</span></div>
+
+      <h3>7.2 · Another Go version</h3>
+      <p>When a chain release asks for a different Go, change one line in your settings and run the script again. Type the version once, in the first line; take it from <a href="https://go.dev/dl/">go.dev/dl</a>, inside the range the release notes allow.</p>
+      <div class="code-block">
+        <div class="code-title"><span>7.2 · On the server, as your admin</span><button class="copy-btn">Copy</button></div>
+        <pre><code>NEW_GO=1.25.5        # the Go version the chain release asks for
+sudo sed -i '/^GO_VERSION=/d; /^GO_SHA256_/d' /root/server-setup.conf   # old version and its pins out
+echo "GO_VERSION=\"$NEW_GO\"" | sudo tee -a /root/server-setup.conf
+sudo bash /root/server-setup.sh</code></pre>
+      </div>
+      <div class="check"><span>the B7 lines say <code>installed: /usr/local/go (go1.25.5; before: go1.24.13)</code> with your versions. A version go.dev does not list stops the run before anything changes. The <code>sed</code> line also removed any checksum pin of the old version; the run prints the new one, to pin again if you like.</span></div>
+      <div class="callout">
+        <strong>Security support</strong>
+        <p>Go fixes security bugs only in its two newest major versions, and a new major version comes out about every six months. By that rhythm, 1.24 left support when Go 1.26 came out (February 2026), and 1.25 when Go 1.27 came out (due August 2026); <a href="https://go.dev/doc/devel/release">go.dev/doc/devel/release</a> has the dates. The chain decides which Go builds it, so use the newest Go its release accepts, and move up when the chain does.</p>
       </div>
     </section>
 
-    <!-- ============================================================ 7 PYTHON -->
+    <!-- ============================================================ 8 PYTHON -->
     <section id="python">
       <div class="section-title">
-        <div class="num">7</div>
+        <div class="num">8</div>
         <h2>Python: conda (Miniforge3) or a venv <span class="step-tag day">commented out</span></h2>
       </div>
       <div class="grid-2">
@@ -1267,7 +1367,7 @@ cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db
       <div class="code-block">
         <div class="code-title"><span>Miniforge3, pinned version, checksum verified (as your user)</span><button class="copy-btn">Copy</button></div>
         <pre><code>MF_VER="26.9.4-2"     # newest on 1 Dec 2026: github.com/conda-forge/miniforge/releases
-MF="Miniforge3-${MF_VER}-$(uname)-$(uname -m).sh"
+MF="Miniforge3-${MF_VER}-$(uname)-$(uname -m).sh"   # Linux-x86_64 or Linux-aarch64: this machine
 BASE="https://github.com/conda-forge/miniforge/releases/download/${MF_VER}"
 cd /tmp &amp;&amp; curl --proto '=https' --tlsv1.2 -fsSLO "$BASE/$MF" &amp;&amp; curl --proto '=https' --tlsv1.2 -fsSLO "$BASE/$MF.sha256"
 sha256sum -c "$MF.sha256"     # must print: ./Miniforge3-…sh: OK
@@ -1278,6 +1378,7 @@ conda config --set auto_activate_base false
 conda create -n chem python=3.12 rdkit numpy pandas jupyterlab
 conda activate chem</code></pre>
       </div>
+      <div class="check"><span><code>sha256sum -c</code> printed <code>OK</code> before anything ran. In a new shell, <code>conda env list</code> shows <code>chem</code>.</span></div>
       <p>Why a pinned version? The "latest" download link has no checksum file next to it, and a checksum is only worth something if it comes from the release you install. The checksum file is published with each release.</p>
       <div class="code-block">
         <div class="code-title"><span>Or: plain venv</span><button class="copy-btn">Copy</button></div>
@@ -1287,12 +1388,13 @@ source ~/.venvs/tools/bin/activate
 pip install --upgrade pip requests
 deactivate</code></pre>
       </div>
+      <div class="check"><span><code>~/.venvs/tools/bin/python -c 'import requests; print(requests.__version__)'</code> → a version number.</span></div>
     </section>
 
-    <!-- ============================================================ 8 NODE -->
+    <!-- ============================================================ 9 NODE -->
     <section id="node">
       <div class="section-title">
-        <div class="num">8</div>
+        <div class="num">9</div>
         <h2>Node.js, clean install <span class="step-tag day">commented out</span></h2>
       </div>
       <p>"Clean" means one Node on the system. Debian's <code>nodejs</code> and a NodeSource or nvm Node fighting over <code>/usr/bin/node</code> is a classic source of confusing errors, so purge first.</p>
@@ -1301,6 +1403,7 @@ deactivate</code></pre>
         <pre><code>apt-get purge -y nodejs npm libnode-dev
 apt-get autoremove -y</code></pre>
       </div>
+      <div class="check"><span><code>command -v node</code> prints nothing: no Node.js is left to fight over <code>/usr/bin/node</code>.</span></div>
       <div class="grid-2">
         <div class="code-block">
           <div class="code-title"><span>Option A · NodeSource (system-wide, via apt)</span><button class="copy-btn">Copy</button></div>
@@ -1320,22 +1423,28 @@ nvm install --lts &amp;&amp; nvm alias default 'lts/*'
 node -v</code></pre>
         </div>
       </div>
-      <p>Choose A for servers (updates arrive with apt), B for development machines where projects need different versions. A trust note on A: NodeSource re-signed its repositories with new SHA-512 keys in January 2026 so they pass Debian 13's stricter checks. If <code>apt-get update</code> shows a NodeSource signature error, run the current setup script again.</p>
+      <div class="check"><span><code>node -v</code> → <code>v24.…</code>, or the line you chose, and <code>command -v node</code> → <code>/usr/bin/node</code> (option A) or a path under <code>~/.nvm</code> (option B).</span></div>
+      <p>Choose A for servers (updates arrive with apt), B for development machines where projects need different versions. Both pick the build for amd64 or arm64 themselves. A trust note on A: NodeSource re-signed its repositories with new SHA-512 keys in January 2026 so they pass Debian 13's stricter checks. If <code>apt-get update</code> shows a NodeSource signature error, run the current setup script again.</p>
     </section>
 
-    <!-- ============================================================ 9 CUDA -->
+    <!-- ============================================================ 10 CUDA -->
     <section id="cuda">
       <div class="section-title">
-        <div class="num">9</div>
+        <div class="num">10</div>
         <h2>CUDA <span class="step-tag day">commented out</span></h2>
       </div>
       <p>Only on a host with an NVIDIA GPU. Check first with <code>lspci | grep -i nvidia</code>; no output means stop here. If Secure Boot is on (<code>mokutil --sb-state</code>), the kernel module must be signed and you will be asked to enrol a key at the next boot.</p>
       <div class="code-block">
-        <div class="code-title"><span>Option A · NVIDIA's CUDA repository, key checked before it is trusted</span><button class="copy-btn">Copy</button></div>
+        <div class="code-title"><span>Option A · 1. Which repository fits this server?</span><button class="copy-btn">Copy</button></div>
         <pre><code>. /etc/os-release
 CUDA_DISTRO="debian${VERSION_ID%%.*}"                       # debian12 or debian13
-ARCH_DIR="$( [ "$(uname -m)" = aarch64 ] &amp;&amp; echo sbsa || echo x86_64 )"
-apt-get install -y "linux-headers-$(uname -r)" build-essential
+case "$(uname -m)" in x86_64) ARCH_DIR=x86_64 ;; aarch64) ARCH_DIR=sbsa ;; *) ARCH_DIR=none ;; esac
+echo "$CUDA_DISTRO/$ARCH_DIR"</code></pre>
+      </div>
+      <div class="check"><span><code>debian12/x86_64</code> or <code>debian13/x86_64</code>, or <code>…/sbsa</code> on an arm64 server (NVIDIA's name for its arm64 server builds). <code>none</code>: there is no CUDA for this machine.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>Option A · 2. NVIDIA's key, checked before it is trusted, then the packages (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>apt-get install -y "linux-headers-$(uname -r)" build-essential
 curl --proto '=https' --tlsv1.2 -fsSLo /tmp/cuda-keyring.deb \
   "https://developer.download.nvidia.com/compute/cuda/repos/${CUDA_DISTRO}/${ARCH_DIR}/cuda-keyring_1.1-1_all.deb"
 rm -rf /tmp/cuda-keyring &amp;&amp; dpkg-deb -x /tmp/cuda-keyring.deb /tmp/cuda-keyring
@@ -1346,24 +1455,25 @@ dpkg -i /tmp/cuda-keyring.deb &amp;&amp; apt-get update
 apt-get install -y nvidia-open cuda-toolkit        # open kernel modules, Turing and newer
 # apt-get install -y cuda-drivers cuda-toolkit     # proprietary modules, older GPUs
 echo 'export PATH=/usr/local/cuda/bin:$PATH' &gt; /etc/profile.d/cuda.sh
-reboot
-# afterwards:  nvidia-smi   and   nvcc --version</code></pre>
+reboot</code></pre>
       </div>
+      <div class="check"><span>the <code>awk</code> line printed exactly <code>EB693B3035CD5710E231E123A4B469963BF863CC</code> before <code>dpkg -i</code> ran. After the reboot, <code>nvidia-smi</code> lists your GPU and <code>nvcc --version</code> names the CUDA release. A 404 from <code>curl</code> means NVIDIA has no build for this Debian and machine: use option B.</span></div>
       <div class="callout danger">
         <strong>Debian 13 and NVIDIA's key</strong>
         <p>Since 1 February 2026, Debian 13's apt rejects signing keys bound with SHA-1, and users report exactly that error for NVIDIA's key ("Signing key on EB69…63CC is not bound"). If <code>apt-get update</code> shows it, use option B. Never work around a signature error by switching verification off.</p>
       </div>
       <div class="code-block">
         <div class="code-title"><span>Option B · Debian's own packages (needs contrib non-free non-free-firmware)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>apt-get install -y linux-headers-amd64 nvidia-driver firmware-misc-nonfree nvidia-cuda-toolkit</code></pre>
+        <pre><code>apt-get install -y "linux-headers-$(dpkg --print-architecture)" nvidia-driver firmware-misc-nonfree nvidia-cuda-toolkit</code></pre>
       </div>
+      <div class="check"><span>after a reboot, <code>nvidia-smi</code> lists your GPU. The headers package name follows the machine: <code>linux-headers-amd64</code> or <code>linux-headers-arm64</code>.</span></div>
       <p>For GPUs inside containers, add <code>nvidia-container-toolkit</code> and run <code>nvidia-ctk runtime configure --runtime=docker</code>. For rootless Docker, add <code>--config ~/.config/docker/daemon.json</code> and restart the user service.</p>
     </section>
 
-    <!-- ============================================================ 10 DOCKER -->
+    <!-- ============================================================ 11 DOCKER -->
     <section id="docker">
       <div class="section-title">
-        <div class="num">10</div>
+        <div class="num">11</div>
         <h2>Rootless Docker under a dedicated user <span class="step-tag day">commented out</span></h2>
       </div>
       <p>
@@ -1398,11 +1508,13 @@ apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin do
                    docker-ce-rootless-extras uidmap dbus-user-session slirp4netns fuse-overlayfs
 # docker-ce-rootless-extras contains rootlesskit and dockerd-rootless-setuptool.sh</code></pre>
       </div>
+      <div class="check"><span>the <code>awk</code> line printed exactly <code>9DC858229FC7DD38854AE2D88D81803C0EBFCD88</code> before the key was installed, and <code>apt-cache policy docker-ce</code> shows a candidate from <code>download.docker.com</code>. <code>Architectures:</code> was filled in for you: amd64 or arm64.</span></div>
       <div class="code-block">
         <div class="code-title"><span>2 · Switch off the rootful daemon (audit D1 fails while it is enabled)</span><button class="copy-btn">Copy</button></div>
         <pre><code>systemctl disable --now docker.service docker.socket
 rm -f /var/run/docker.sock</code></pre>
       </div>
+      <div class="check"><span><code>systemctl is-enabled docker.service</code> → <code>disabled</code> (audit D1).</span></div>
       <div class="code-block">
         <div class="code-title"><span>3 · Dedicated user with subordinate ids and linger (no password, no SSH key)</span><button class="copy-btn">Copy</button></div>
         <pre><code>DOCKER_USER=dockerd
@@ -1410,6 +1522,7 @@ id "$DOCKER_USER" &gt;/dev/null 2&gt;&amp;1 || useradd --create-home --shell /bi
 grep "^$DOCKER_USER:" /etc/subuid /etc/subgid      # expect e.g. dockerd:100000:65536
 loginctl enable-linger "$DOCKER_USER"              # its services run without a login</code></pre>
       </div>
+      <div class="check"><span>the <code>grep</code> line shows the user in both files, for example <code>/etc/subuid:dockerd:100000:65536</code>.</span></div>
       <div class="code-block">
         <div class="code-title"><span>4 · Run the setup tool as that user</span><button class="copy-btn">Copy</button></div>
         <pre><code>DUID=$(id -u "$DOCKER_USER")
@@ -1420,116 +1533,151 @@ sudo -iu "$DOCKER_USER" env XDG_RUNTIME_DIR=/run/user/$DUID \
 # apt-get install -y systemd-container
 # machinectl shell "$DOCKER_USER@" /usr/bin/dockerd-rootless-setuptool.sh install</code></pre>
       </div>
+      <div class="check"><span>the tool reports <code>Installed docker.service successfully</code>.</span></div>
       <div class="code-block">
         <div class="code-title"><span>5 · Point the CLI at the user's daemon, then test</span><button class="copy-btn">Copy</button></div>
         <pre><code>grep -q DOCKER_HOST "/home/$DOCKER_USER/.bashrc" || echo "export DOCKER_HOST=unix:///run/user/$DUID/docker.sock" &gt;&gt; "/home/$DOCKER_USER/.bashrc"
 sudo -iu dockerd docker run --rm hello-world
 sudo -iu dockerd docker info | grep -i rootless
-sudo -iu dockerd journalctl --user -u docker -f</code></pre>
+sudo -iu dockerd journalctl --user -u docker -f     # follow its log; Ctrl+C stops</code></pre>
       </div>
+      <div class="check"><span><code>hello-world</code> prints <code>Hello from Docker!</code>, and the <code>docker info</code> line shows <code>rootless</code>.</span></div>
       <div class="callout info">
         <strong>Limits worth knowing</strong>
         <p>Ports below 1024 are not allowed by default: keep nginx on 443 and let it proxy to the container on, say, 8080. Setting <code>net.ipv4.ip_unprivileged_port_start=80</code> would let the container bind 80 and 443, but it lets <em>every</em> local user bind them, so it is not recommended. No per-container AppArmor profiles. <code>--net=host</code> means RootlessKit's namespace, not the real host. If you do not need the Docker API at all, Podman is rootless by design: <code>apt-get install -y podman</code>.</p>
       </div>
     </section>
 
-    <!-- ============================================================ 11 STORAGE -->
+    <!-- ============================================================ 12 STORAGE -->
     <section id="storage">
       <div class="section-title">
-        <div class="num">11</div>
-        <h2>Mounting remote storage: sshfs, WebDAV, CIFS, S3</h2>
+        <div class="num">12</div>
+        <h2>Remote storage: sshfs, WebDAV, CIFS, S3</h2>
       </div>
-      <p>Typical use: off-site copies of <code>~/.genesis/config</code>, snapshots and logs. A Hetzner Storage Box or a NAS speaks the first three; S3 buckets come from AWS or any S3-compatible provider. The script installs <code>sshfs davfs2 cifs-utils</code>; the mounts are templates for you to fill in.</p>
+      <p>Typical use: off-site copies of the node's config, snapshots and logs. A Hetzner Storage Box or a NAS speaks the first three; S3 buckets come from AWS or any S3-compatible provider. The script installs <code>sshfs davfs2 cifs-utils</code> (B9); the backups and mounts below are steps you take when you need them. Paste them into a root shell on the server: <code>ssh genesis-val</code>, then <code>sudo -i</code>.</p>
 
-      <h3>11.0 · Encrypt before it leaves the server</h3>
-      <p>Whoever runs the storage can read what you copy there. For configs and keys, encrypt on this server first. <strong>restic</strong> does that, with deduplication, and talks to sftp, S3 and more directly, without a mount.</p>
+      <h3>12.0 · Your storage values, typed once</h3>
+      <p>The storage account's name, host and port come from your provider's panel. Everything else is filled in for you, including the owner of the mounted files: your admin account, read from your settings file.</p>
       <div class="code-block">
-        <div class="code-title"><span>restic (paste as root)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>apt-get install -y restic
-install -m 600 /dev/null /root/.restic-pass &amp;&amp; nano /root/.restic-pass
-#   one long random passphrase; keep a copy OFFLINE, without it the backups are lost
-export RESTIC_PASSWORD_FILE=/root/.restic-pass
-export RESTIC_REPOSITORY="sftp:storagebox:/restic/genesis"   # "storagebox" = Host in /root/.ssh/config
-restic init
-restic backup /home/joe/.genesis/config
-restic snapshots</code></pre>
+        <div class="code-title"><span>12.0 · Root shell · set once</span><button class="copy-btn">Copy</button></div>
+        <pre><code>. /root/server-setup.conf                     # your admin name, from your settings
+OWNER="uid=$(id -u "$ADMIN_USER"),gid=$(id -g "$ADMIN_USER")"   # mounted files belong to your admin
+BOX_USER=u123456                              # storage account user, from the provider's panel
+BOX_HOST=u123456.your-storagebox.de           # storage host name
+BOX_PORT=23                                   # its SSH port (a Hetzner Storage Box uses 23)</code></pre>
       </div>
+      <div class="check"><span><code>echo "$BOX_USER@$BOX_HOST port $BOX_PORT, files for $ADMIN_USER ($OWNER)"</code> → your values. A new root shell later? Paste the same lines there first.</span></div>
+
+      <h3>12.1 · A key for root, the storage host checked, a short name</h3>
+      <p>Backups and mounts run as root, without anyone typing a password, so root gets its own key for the storage side. First look at the storage host's fingerprints, and trust them only if they match what your provider publishes: the same check as A0, for the other end.</p>
+      <div class="code-block">
+        <div class="code-title"><span>12.1 · 1. Key, and the storage host's fingerprints (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>[ -f /root/.ssh/id_ed25519_storage ] || ssh-keygen -t ed25519 -N "" -C "root@$(hostname)-storage" -f /root/.ssh/id_ed25519_storage
+ssh-keyscan -p "$BOX_PORT" "$BOX_HOST" 2&gt;/dev/null &gt; /root/box_hostkeys
+ssh-keygen -lf /root/box_hostkeys</code></pre>
+      </div>
+      <div class="check"><span>every <code>SHA256:…</code> value printed appears in your provider's published list. If one does not: stop, delete <code>/root/box_hostkeys</code>, and ask the provider.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>12.1 · 2. Trust them, add the short name "storagebox", copy the key (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>cat /root/box_hostkeys &gt;&gt; /root/.ssh/known_hosts &amp;&amp; rm /root/box_hostkeys
+touch /root/.ssh/config &amp;&amp; chmod 600 /root/.ssh/config
+grep -qx 'Host storagebox' /root/.ssh/config || cat &gt;&gt; /root/.ssh/config &lt;&lt;EOF
+
+Host storagebox
+    HostName $BOX_HOST
+    User $BOX_USER
+    Port $BOX_PORT
+    IdentityFile /root/.ssh/id_ed25519_storage
+    IdentitiesOnly yes
+EOF
+ssh-copy-id -i /root/.ssh/id_ed25519_storage.pub storagebox     # asks for the storage password, once</code></pre>
+      </div>
+      <div class="check"><span><code>echo ls | sftp -b - storagebox</code> → a listing of the storage side, without any password question.</span></div>
+
+      <h3>12.2 · Encrypt before it leaves the server</h3>
+      <p>Whoever runs the storage can read what you copy there. For configs and keys, encrypt on this server first. <strong>restic</strong> does that, with deduplication, and talks to the storage over SFTP directly, without a mount. The passphrase is made for you, long and random. The <code>[ -s … ]</code> guard means a second paste never replaces it: a new passphrase would lock you out of every earlier backup.</p>
+      <div class="code-block">
+        <div class="code-title"><span>12.2 · restic (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>apt-get install -y restic
+[ -s /root/.restic-pass ] || { install -m 600 /dev/null /root/.restic-pass
+  head -c 32 /dev/urandom | base64 &gt; /root/.restic-pass; }
+cat /root/.restic-pass                     # store this in your password manager NOW
+export RESTIC_PASSWORD_FILE=/root/.restic-pass
+export RESTIC_REPOSITORY="sftp:storagebox:/restic/$(hostname)"
+restic cat config &gt;/dev/null 2&gt;&amp;1 || restic init
+CFG=$(for d in /root/.*/config /home/*/.*/config; do [ -f "$d/genesis.json" ] &amp;&amp; echo "$d"; done)
+echo "$CFG"                                # the node's config folder(s), found for you
+restic backup $CFG</code></pre>
+      </div>
+      <div class="check"><span><code>restic snapshots</code> → a line with today's date, this server's name and the config folder. If <code>echo "$CFG"</code> printed nothing, there is no node on this server yet: run the last three lines again once there is.</span></div>
       <div class="callout danger">
         <strong>Validator rule</strong>
-        <p>Never restore an old <code>priv_validator_state.json</code> onto a node that has signed since. It resets the record of what the validator last signed and can make it double-sign, which is slashed.</p>
+        <p>Never restore an old <code>priv_validator_state.json</code> onto a node that has signed since. It resets the record of what the validator last signed and can make it double-sign, which is slashed. Without the passphrase, restic backups cannot be read by anyone, including you: keep that copy offline.</p>
       </div>
 
+      <h3>12.3 · Mounts: which one, and the options they share</h3>
       <div class="table-wrap">
         <table class="facts">
-          <tr><th>sshfs</th><td>Needs only SSH on the other side. Encrypted. Uses a key. Good for ad-hoc access and backups to a box you control.</td></tr>
+          <tr><th>sshfs</th><td>Needs only SSH on the other side. Encrypted. Uses root's key from 12.1. Good for ad-hoc access and backups to a box you control.</td></tr>
           <tr><th>WebDAV (davfs2)</th><td>Runs over HTTPS. Nextcloud, ownCloud and many storage services. Caches locally and uploads on close, so it is slower.</td></tr>
           <tr><th>CIFS / SMB</th><td>Windows, Samba and NAS shares. Fastest on a LAN. Over the internet, use SMB 3.1.1 with <code>seal</code> (encryption).</td></tr>
           <tr><th>S3 (s3fs)</th><td>Object storage: AWS by default, or any S3-compatible provider (Hetzner, Wasabi, MinIO). Cheap and durable for backups and snapshot archives. Not a real filesystem: no rename, no append. Never put live chain data on it. Turn on versioning or object lock on the bucket: then even a stolen key cannot erase old backups.</td></tr>
         </table>
       </div>
-
-      <h3>fstab options used everywhere</h3>
       <div class="pill-list">
         <span class="pill">_netdev · wait for the network</span>
         <span class="pill">nofail · boot even if the mount fails</span>
         <span class="pill">noauto,x-systemd.automount · mount on first access</span>
         <span class="pill">nosuid,nodev,noexec · backups are data, not programs</span>
         <span class="pill">x-systemd.mount-timeout=30</span>
-        <span class="pill">uid=1000,gid=1000 · files owned by you</span>
+        <span class="pill">$OWNER · files owned by your admin</span>
       </div>
       <div class="callout danger">
         <strong>Never omit <code>nofail</code> on a VPS, never put a secret in fstab</strong>
-        <p>Without <code>nofail</code>, an unreachable NAS drops the server into emergency mode at boot, and you are back to the provider's console. Credentials go in a root-only file, never in <code>/etc/fstab</code> (every user can read it) and never in this script (it may end up in git). Create the file empty with the right mode first, then edit it, so the secret is never readable for a moment: <code>install -m 600 /dev/null /path/to/file &amp;&amp; nano /path/to/file</code>. The audit checks <code>nofail</code>, <code>nosuid,nodev</code> and the credential files (M1 to M4).</p>
+        <p>Without <code>nofail</code>, an unreachable NAS drops the server into emergency mode at boot, and you are back to the provider's console. Credentials go in a root-only file, never in <code>/etc/fstab</code> (every user can read it) and never in the script or its settings (they may end up in git). The blocks below create each credential file empty with mode 600 first and only then open it, so the secret is never readable for a moment. Each <code>/etc/fstab</code> line is written for you from your values, and only if that mount point has no line yet. The audit checks <code>nofail</code>, <code>nosuid,nodev</code> and the credential files (M1 to M4).</p>
       </div>
 
-      <h3>11.1 · sshfs</h3>
+      <h3>12.4 · sshfs</h3>
       <div class="code-block">
-        <div class="code-title"><span>Root's key for unattended mounts, host key checked, then a one-off mount</span><button class="copy-btn">Copy</button></div>
-        <pre><code>ssh-keygen -t ed25519 -N "" -C "root@$(hostname)-sshfs" -f /root/.ssh/id_ed25519_sshfs
-# compare with the fingerprint your provider publishes BEFORE trusting it, then record it:
-ssh-keyscan -p 23 u123456.your-storagebox.de 2&gt;/dev/null | ssh-keygen -lf -
-ssh-keyscan -p 23 u123456.your-storagebox.de 2&gt;/dev/null &gt;&gt; /root/.ssh/known_hosts
-ssh-copy-id -i /root/.ssh/id_ed25519_sshfs.pub -p 23 u123456@u123456.your-storagebox.de
+        <div class="code-title"><span>12.4 · Folder on the storage side, mount point, fstab line (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>echo '-mkdir /backups' | sftp -b - storagebox
 mkdir -p /mnt/backup-ssh
-sshfs -p 23 -o IdentityFile=/root/.ssh/id_ed25519_sshfs,reconnect,ServerAliveInterval=15 \
-      u123456@u123456.your-storagebox.de:/backups /mnt/backup-ssh
-fusermount3 -u /mnt/backup-ssh      # unmount</code></pre>
+grep -q ' /mnt/backup-ssh ' /etc/fstab || echo "$BOX_USER@$BOX_HOST:/backups /mnt/backup-ssh fuse.sshfs noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,port=$BOX_PORT,IdentityFile=/root/.ssh/id_ed25519_storage,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,allow_other,default_permissions,$OWNER,umask=077 0 0" &gt;&gt; /etc/fstab
+systemctl daemon-reload</code></pre>
       </div>
-      <div class="code-block">
-        <div class="code-title"><span>/etc/fstab (one line)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>u123456@u123456.your-storagebox.de:/backups /mnt/backup-ssh fuse.sshfs noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,port=23,IdentityFile=/root/.ssh/id_ed25519_sshfs,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,allow_other,default_permissions,uid=1000,gid=1000,umask=077 0 0</code></pre>
-      </div>
-      <p><code>allow_other</code> lets your user see files that root mounted. It needs <code>default_permissions</code> next to it: without it, FUSE skips permission checks and <em>every</em> local user can read and write the backup (audit M3).</p>
+      <div class="check"><span><code>ls /mnt/backup-ssh</code> works (empty on a new box), and <code>findmnt /mnt/backup-ssh</code> shows a line with <code>fuse.sshfs</code>.</span></div>
+      <p><code>allow_other</code> lets your admin see files that root mounted. It needs <code>default_permissions</code> next to it: without it, FUSE skips permission checks and <em>every</em> local user can read and write the backup (audit M3).</p>
 
-      <h3>11.2 · WebDAV with davfs2</h3>
+      <h3>12.5 · WebDAV with davfs2</h3>
       <div class="code-block">
-        <div class="code-title"><span>/etc/davfs2/secrets (Debian ships it with mode 600; add one line)</span><button class="copy-btn">Copy</button></div>
-        <pre><code># &lt;url-or-mountpoint&gt;  &lt;user&gt;  &lt;password&gt;   (quote passwords with spaces or symbols)
-https://cloud.example.org/remote.php/dav/files/joe/ joe "app-password-here"</code></pre>
+        <div class="code-title"><span>12.5 · Address once, then password, mount point, fstab line (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>DAV_URL=https://cloud.example.org/remote.php/dav/files/jo/     # your WebDAV address
+mkdir -p /mnt/backup-dav
+grep -q '^/mnt/backup-dav ' /etc/davfs2/secrets || echo '/mnt/backup-dav  YOUR-USER  "YOUR-APP-PASSWORD"' &gt;&gt; /etc/davfs2/secrets
+nano /etc/davfs2/secrets                  # last line: put in your user and app password
+grep -q ' /mnt/backup-dav ' /etc/fstab || echo "$DAV_URL /mnt/backup-dav davfs noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,$OWNER,file_mode=0600,dir_mode=0700 0 0" &gt;&gt; /etc/fstab
+systemctl daemon-reload</code></pre>
       </div>
-      <div class="code-block">
-        <div class="code-title"><span>/etc/fstab</span><button class="copy-btn">Copy</button></div>
-        <pre><code>https://cloud.example.org/remote.php/dav/files/joe/ /mnt/backup-dav davfs noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,uid=1000,gid=1000,file_mode=0600,dir_mode=0700 0 0</code></pre>
-      </div>
-      <p>The script pre-answers davfs2's install question with "no setuid", the safer choice when only root mounts. On Nextcloud, set <code>use_locks 0</code> in <code>/etc/davfs2/davfs2.conf</code> if writes hang.</p>
+      <div class="check"><span><code>ls /mnt/backup-dav</code> shows your cloud folder. <code>stat -c '%U %a' /etc/davfs2/secrets</code> → <code>root 600</code>.</span></div>
+      <p>davfs2 finds the password by the mount point, so the address is typed only once. The script pre-answers davfs2's install question with "no setuid", the safer choice when only root mounts. On Nextcloud, set <code>use_locks 0</code> in <code>/etc/davfs2/davfs2.conf</code> if writes hang.</p>
 
-      <h3>11.3 · CIFS / SMB</h3>
+      <h3>12.6 · CIFS / SMB</h3>
       <div class="code-block">
-        <div class="code-title"><span>Credentials file, created private, then edited</span><button class="copy-btn">Copy</button></div>
-        <pre><code>install -m 600 /dev/null /root/.smb-backup.cred &amp;&amp; nano /root/.smb-backup.cred
-#   username=u123456
-#   password=change-me
-#   domain=WORKGROUP</code></pre>
+        <div class="code-title"><span>12.6 · Share once, then credentials, mount point, fstab line (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>SMB_SHARE=//u123456.your-storagebox.de/backup                  # your share: //host/share
+mkdir -p /mnt/backup-smb
+[ -e /root/.smb-backup.cred ] || { install -m 600 /dev/null /root/.smb-backup.cred
+  printf 'username=%s\npassword=\ndomain=WORKGROUP\n' "$BOX_USER" &gt; /root/.smb-backup.cred; }
+nano /root/.smb-backup.cred               # type the password after "password="
+grep -q ' /mnt/backup-smb ' /etc/fstab || echo "$SMB_SHARE /mnt/backup-smb cifs credentials=/root/.smb-backup.cred,vers=3.1.1,seal,$OWNER,file_mode=0600,dir_mode=0700,iocharset=utf8,noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,x-systemd.mount-timeout=30 0 0" &gt;&gt; /etc/fstab
+systemctl daemon-reload</code></pre>
       </div>
-      <div class="code-block">
-        <div class="code-title"><span>/etc/fstab</span><button class="copy-btn">Copy</button></div>
-        <pre><code>//u123456.your-storagebox.de/backup /mnt/backup-smb cifs credentials=/root/.smb-backup.cred,vers=3.1.1,seal,uid=1000,gid=1000,file_mode=0600,dir_mode=0700,iocharset=utf8,noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,x-systemd.mount-timeout=30 0 0</code></pre>
-      </div>
+      <div class="check"><span><code>ls /mnt/backup-smb</code> shows the share, and <code>df -h /mnt/backup-smb</code> its size.</span></div>
 
-      <h3>11.4 · S3 object storage with s3fs <span class="step-tag day">commented out</span></h3>
+      <h3>12.7 · S3 object storage with s3fs <span class="step-tag day">commented out</span></h3>
       <p>The bucket's <strong>region</strong> decides the endpoint URL and is used to sign every request (SigV4). The default provider is AWS; another S3-compatible provider only changes the URL and region. Use an access key limited to this one bucket by an IAM policy, never your account's root key.</p>
       <div class="code-block">
-        <div class="code-title"><span>Settings: provider and region</span><button class="copy-btn">Copy</button></div>
+        <div class="code-title"><span>12.7 · 1. Bucket, region and provider, typed once (root shell)</span><button class="copy-btn">Copy</button></div>
         <pre><code>S3_BUCKET="genesisl1-backups"
 S3_REGION="eu-central-1"                                   # AWS region of the bucket
 S3_URL="https://s3.${S3_REGION}.amazonaws.com"             # AWS (default)
@@ -1538,59 +1686,245 @@ S3_URL="https://s3.${S3_REGION}.amazonaws.com"             # AWS (default)
 # S3_URL="https://${S3_REGION}.digitaloceanspaces.com"                # DigitalOcean Spaces
 # S3_URL="https://minio.example.org"; S3_REGION="us-east-1"           # MinIO (add use_path_request_style)</code></pre>
       </div>
+      <div class="check"><span><code>echo "$S3_BUCKET in $S3_REGION via $S3_URL"</code> → your bucket, its region and the provider's address.</span></div>
       <div class="code-block">
-        <div class="code-title"><span>Install, credentials file (one line ACCESS_KEY_ID:SECRET_ACCESS_KEY), one-off mount</span><button class="copy-btn">Copy</button></div>
+        <div class="code-title"><span>12.7 · 2. Install, access key, mount point, fstab line (root shell)</span><button class="copy-btn">Copy</button></div>
         <pre><code>apt-get install -y s3fs
 mkdir -p /mnt/backup-s3
-install -m 600 /dev/null /etc/passwd-s3fs &amp;&amp; nano /etc/passwd-s3fs
-s3fs "$S3_BUCKET" /mnt/backup-s3 \
-  -o passwd_file=/etc/passwd-s3fs,url="$S3_URL",endpoint="$S3_REGION",allow_other,uid=1000,gid=1000,umask=0077
-# s3fs calls the region "endpoint".   unmount: fusermount3 -u /mnt/backup-s3</code></pre>
+[ -e /etc/passwd-s3fs ] || install -m 600 /dev/null /etc/passwd-s3fs
+nano /etc/passwd-s3fs                     # one line:  ACCESS_KEY_ID:SECRET_ACCESS_KEY
+grep -q ' /mnt/backup-s3 ' /etc/fstab || echo "$S3_BUCKET /mnt/backup-s3 fuse.s3fs _netdev,nofail,noauto,x-systemd.automount,nosuid,nodev,noexec,passwd_file=/etc/passwd-s3fs,url=$S3_URL,endpoint=$S3_REGION,allow_other,$OWNER,umask=0077 0 0" &gt;&gt; /etc/fstab
+systemctl daemon-reload</code></pre>
       </div>
-      <div class="code-block">
-        <div class="code-title"><span>/etc/fstab (the bucket name takes the place of the device)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>genesisl1-backups /mnt/backup-s3 fuse.s3fs _netdev,nofail,noauto,x-systemd.automount,nosuid,nodev,noexec,passwd_file=/etc/passwd-s3fs,url=https://s3.eu-central-1.amazonaws.com,endpoint=eu-central-1,allow_other,uid=1000,gid=1000,umask=0077 0 0</code></pre>
-      </div>
-      <p>The script also shows <strong>rclone</strong> as an alternative (one tool for S3, B2, GCS and more, with better caching; <code>rclone config</code> stores the keys with mode 600). For plain backups, restic (11.0) or <code>rclone sync</code> without any mount is simpler and more robust.</p>
+      <div class="check"><span><code>ls /mnt/backup-s3</code> lists the bucket. s3fs calls the region "endpoint"; the bucket name takes the place of the device.</span></div>
+      <p>The script also shows <strong>rclone</strong> as an alternative (one tool for S3, B2, GCS and more, with better caching; <code>rclone config</code> stores the keys with mode 600). For plain backups, restic (12.2) or <code>rclone sync</code> without any mount is simpler and more robust.</p>
 
+      <h3>12.8 · Check every mount at once</h3>
       <div class="code-block">
-        <div class="code-title"><span>Test any of the four</span><button class="copy-btn">Copy</button></div>
-        <pre><code>systemctl daemon-reload
-ls /mnt/backup-smb &amp;&amp; df -h /mnt/backup-smb
+        <div class="code-title"><span>12.8 · Root shell</span><button class="copy-btn">Copy</button></div>
+        <pre><code>findmnt --verify
 findmnt -t fuse.sshfs,davfs,cifs,fuse.s3fs</code></pre>
       </div>
+      <div class="check"><span>the first command says <code>Success, no errors or warnings detected</code>, or <code>0 parse errors, 0 errors</code> followed by warnings about a WebDAV or S3 line. Those warnings are expected: davfs and s3fs are not kernel filesystems, so findmnt cannot look inside them. The second lists each mount you have opened since the last boot. The next audit shows PASS for M1 to M4.</span></div>
     </section>
 
-    <!-- ============================================================ 12 RUN + AUDIT -->
-    <section id="run">
+    <!-- ============================================================ 13 LOCK SSH -->
+    <section id="lockdown">
       <div class="section-title">
-        <div class="num">12</div>
-        <h2>Run, audit and keep the evidence</h2>
+        <div class="num">13</div>
+        <h2>Lock SSH, last: no root, no passwords, then you confirm</h2>
+      </div>
+      <p>
+        Closing root login and password login is the step that can lock you out, so the script does it last (B10), when everything else is in place, and it does not trust itself: the change undoes itself after 15 minutes unless <em>you</em> prove, from a new login, that you can still get in. This replaces the two phases of the first version. You no longer edit anything between two runs, and the server is never left half-hardened because a second run was forgotten.
+      </p>
+
+      <h3>13.1 · What happens at the end of the run</h3>
+      <div class="timeline">
+        <div class="timeline-item"><strong>1 · Is your admin account ready?</strong><p>It needs a key, a sudo password and the groups <code>sudo</code> and <code>sshusers</code> (section 5). Ready: root login closes (<code>PermitRootLogin no</code>). Not ready: root keeps key-only login (<code>prohibit-password</code>), the run says what is missing, and so does the audit (S2).</p></div>
+        <div class="timeline-item"><strong>2 · New SSH settings, tested before use</strong><p>One file, <code>/etc/ssh/sshd_config.d/10-server-baseline.conf</code> (13.3). <code>sshd -t</code> checks it first; a rejected file is taken out again, so it can never stop sshd at the next boot.</p></div>
+        <div class="timeline-item"><strong>3 · An undo timer starts, then sshd reloads</strong><p>The timer puts the previous SSH settings back after 15 minutes (<code>SSH_CONFIRM_MINUTES</code>). sshd is reloaded, not restarted: the session you ran the script in stays open.</p></div>
+        <div class="timeline-item"><strong>4 · You confirm, from a NEW terminal</strong><p>The new login proves your key works with the new settings, and sudo proves your password. The timer stops, and the confirmation is written to <code>/var/log/server-baseline/ssh-confirm.log</code>.</p></div>
       </div>
       <div class="code-block">
-        <div class="code-title"><span>On the server</span><button class="copy-btn">Copy</button></div>
-        <pre><code>bash -n server-setup.sh                 # syntax check only
-sudo bash server-setup.sh               # apply (phase 1, or phase 2 with HARDEN_SSH="yes"), then audit
-sudo bash server-setup.sh --audit       # check only, change nothing; exit code 1 if anything FAILs
-bash server-setup.sh --help
-sudo ls -l /var/log/server-baseline/    # audit-&lt;time&gt;.txt reports, apply-&lt;time&gt;.log run logs, root only</code></pre>
+        <div class="code-title"><span>The last lines of the run (your time, name and address)</span></div>
+        <pre><code>==&gt; B10. Close root login and password login (last step)
+written:   /etc/ssh/sshd_config.d/10-server-baseline.conf
+written:   /usr/local/sbin/server-baseline-ssh-undo
+armed:     the SSH change is undone at 14:35 UTC unless you confirm it
+port 22
+permitrootlogin no
+passwordauthentication no
+allowgroups sshusers
+…
+==&gt; ONE MORE STEP, before 14:35 UTC: confirm the new SSH settings
+    1. Keep THIS terminal open.
+    2. In a NEW terminal on your workstation, run:
+         ssh -t -p 22 jo@203.0.113.10 'sudo bash /root/server-setup.sh --confirm'
+       or, with the short names from step A4 of the guide:
+         ssh -t genesis-val 'sudo bash /root/server-setup.sh --confirm'
+    No confirmation by 14:35 UTC? The SSH settings go back to how they were,
+    so you can always get in again. Nothing else is undone.</code></pre>
+      </div>
+      <div class="check"><span>you ran the confirm command (A5 step 4), sudo asked for your password, and the output says <code>confirmed by jo</code> with your admin name. Then <code>ssh genesis-val-root true</code> → <code>Permission denied (publickey)</code>.</span></div>
+      <p>Times in the run's output are the server's time zone, usually UTC on a VPS. The audit report written by the confirm run is the one to keep as evidence: it shows the final state, with <code>ssh: no change waiting for confirmation</code>.</p>
+
+      <h3>13.2 · What if…</h3>
+      <div class="table-wrap">
+        <table class="facts">
+          <tr><th>you do not confirm in time</th><td>At the time printed, the timer puts the previous SSH settings back, writes a line to <code>ssh-confirm.log</code> and a warning to the journal (<code>journalctl -t server-baseline</code>). Everything else the run did stays. Run A5 step 3 again to try once more.</td></tr>
+          <tr><th>the new login fails</th><td>Keep the old terminal. <code>ssh -v genesis-val</code> shows why. Do nothing and the timer undoes the change, or undo it at once, in the old terminal: <code>/usr/local/sbin/server-baseline-ssh-undo</code>.</td></tr>
+          <tr><th>you confirm in the old session</th><td>Refused, also from the provider's console or inside tmux: the proof has to come from a login that started after the change.</td></tr>
+          <tr><th>you confirm as root</th><td>Refused while root login is closed: confirm as your admin, through sudo, as printed.</td></tr>
+          <tr><th>the server reboots first</th><td>The timer does not survive a reboot, so the new settings stay. The next run notices (<code>AN SSH CHANGE WAS NEVER CONFIRMED</code>) and gives it a new 15-minute window; the audit's <code>ssh:</code> line says so too. Confirm before you reboot.</td></tr>
+          <tr><th>there is no terminal</th><td>Without <code>ssh -t</code>, in cron or in Ansible, nobody can be asked for a sudo password. Root then keeps key-only login and the audit shows FAIL S2, naming what is missing. Set the password (section 5) and run again.</td></tr>
+          <tr><th>no systemd, or <code>SSH_CONFIRM_MINUTES="0"</code></th><td>No timer, and the run says so. Test a new login before you close your session. Meant for automation that tests the new login itself.</td></tr>
+        </table>
+      </div>
+      <div class="callout info">
+        <strong>Reading S2: <code>without-password</code></strong>
+        <p><code>sshd -T</code> prints the old name <code>without-password</code> for <code>prohibit-password</code>: root may log in with a key, not with a password. That is the safe half-way state the script keeps while the admin account is not ready. In the first version it was the normal state after phase 1, because nothing asked for the admin's sudo password. Now the run asks for it, so one run ends with <code>PermitRootLogin no</code>.</p>
       </div>
 
-      <h3>12.1 · What a report looks like</h3>
-      <p>Each report starts with the host, the time in UTC, the OS and kernel, the SHA-256 of the script that produced it and the settings it ran with, then one line per check. When a check does not pass, the line below it says why and usually what to type. This is the layout; your values will differ:</p>
+      <h3 id="phase2">13.3 · The SSH drop-in</h3>
+      <p>
+        Debian reads the files in <code>sshd_config.d/</code> at the <em>top</em> of <code>sshd_config</code>, and for sshd the <em>first</em> value of a setting wins, so these lines beat anything later, such as a cloud provider's own <code>50-cloud-init.conf</code>. Two exceptions add up instead: <code>Port</code> and <code>ListenAddress</code>. If <code>sshd_config</code> itself has an uncommented <code>Port 22</code>, sshd listens on 22 and on your <code>SSH_PORT</code>; <code>sshd -T | grep ^port</code> shows what is really in effect.
+      </p>
       <div class="code-block">
-        <div class="code-title"><span>/var/log/server-baseline/audit-20261201T120000Z.txt (layout)</span></div>
+        <div class="code-title"><span>/etc/ssh/sshd_config.d/10-server-baseline.conf (mode 600)</span></div>
+        <pre><code>Port 22
+PermitRootLogin no                 # "prohibit-password" while the admin account is not ready
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys   # not the legacy authorized_keys2
+HostbasedAuthentication no
+IgnoreRhosts yes
+PermitUserEnvironment no
+GSSAPIAuthentication no
+DisableForwarding yes              # no X11, agent or TCP forwarding (13.4 opens tunnels for you)
+MaxAuthTries 3
+MaxSessions 10
+MaxStartups 10:30:60
+LoginGraceTime 30
+ClientAliveInterval 300
+ClientAliveCountMax 3
+LogLevel VERBOSE                   # logs which key was used for every login
+Banner /etc/issue.net
+AllowGroups sshusers               # only members may log in
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,…,curve25519-sha256,…
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,…
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com</code></pre>
+      </div>
+      <div class="check"><span><code>sudo sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|allowgroups) '</code> → your port, <code>permitrootlogin no</code>, <code>passwordauthentication no</code>, <code>allowgroups sshusers</code>. The run prints the same four lines.</span></div>
+      <div class="grid-2">
+        <div class="mini-card"><strong>Algorithm lists that fit the installed OpenSSH</strong>The script builds the three lists from what <code>ssh -Q</code> reports, keeping only modern choices in a fixed order. Debian 12 ships OpenSSH 9.2, Debian 13 ships 10.0, which adds the post-quantum hybrid <code>mlkem768x25519-sha256</code>. Tested on both: Debian's defaults still offer <code>hmac-sha1</code> and <code>umac-64</code> MACs; the drop-in removes them.</div>
+        <div class="mini-card"><strong>More guards</strong>No account with a key: no SSH change at all. Accounts that have keys but are not in <code>sshusers</code> are named, with the command to add them, and so are keys in a legacy <code>authorized_keys2</code>, which the drop-in stops reading. All files in <code>sshd_config.d/</code> become readable by root only (audit SE). Remove the drop-in for good: delete it and run <code>systemctl reload ssh</code>, from the provider's web console if you are locked out. On Debian the service is called <code>ssh</code>, not <code>sshd</code>.</div>
+      </div>
+
+      <h3>13.4 · Tunnels for your admin only</h3>
+      <p><code>DisableForwarding yes</code> also blocks <code>ssh -L</code>, which is handy for reaching the RPC on <code>127.0.0.1:26657</code> from your workstation. Allow local forwarding for your admin only, with a <code>Match</code> block in a file of its own. The script rewrites <code>10-server-baseline.conf</code> on every change, never this one. The block below writes it from your settings file, so there is no name to type.</p>
+      <div class="code-block">
+        <div class="code-title"><span>13.4 · Root shell on the server (ssh genesis-val, then sudo -i)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>. /root/server-setup.conf
+cat &gt; /etc/ssh/sshd_config.d/20-tunnel-admin.conf &lt;&lt;EOF
+Match User $ADMIN_USER
+    DisableForwarding no
+    AllowTcpForwarding local
+    X11Forwarding no
+    AllowAgentForwarding no
+    AllowStreamLocalForwarding no
+EOF
+chmod 600 /etc/ssh/sshd_config.d/20-tunnel-admin.conf
+sshd -t &amp;&amp; systemctl reload ssh</code></pre>
+      </div>
+      <div class="check"><span><code>sshd -T -C user=$ADMIN_USER,host=x,addr=192.0.2.1 | grep -E '^(disableforwarding|allowtcpforwarding) '</code> → <code>disableforwarding no</code> and <code>allowtcpforwarding local</code>. With <code>user=root</code> instead: <code>disableforwarding yes</code>. Tested on Debian 12 and 13.</span></div>
+      <p>Use it from the workstation: <code>ssh -N -L 26657:127.0.0.1:26657 genesis-val</code>, and in another terminal <code>curl -s localhost:26657/status</code>.</p>
+
+      <h3>13.5 · Changing the SSH port, safely</h3>
+      <p>The port is one line in your settings. ufw opens the new port <em>and</em> keeps every port sshd listens on now, so the change cannot cut off your current way in. Type the port once in each terminal.</p>
+      <div class="code-block">
+        <div class="code-title"><span>13.5 · 1. On the server, as your admin (ssh genesis-val)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>NEW_PORT=2222        # the SSH port you want
+sudo sed -i '/^SSH_PORT=/d' /root/server-setup.conf
+echo "SSH_PORT=\"$NEW_PORT\"" | sudo tee -a /root/server-setup.conf
+sudo bash /root/server-setup.sh</code></pre>
+      </div>
+      <div class="check"><span>the run ends with <code>==&gt; ONE MORE STEP</code>, and its first command contains <code>-p 2222</code>, your new port.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>13.5 · 2. On the workstation: the short name follows, then confirm</span><button class="copy-btn">Copy</button></div>
+        <pre><code>NEW_PORT=2222        # the same port
+cfg=~/.ssh/config
+sed "/^Host genesis-val\$/,/^\$/ s/^    Port .*/    Port $NEW_PORT/" "$cfg" &gt; "$cfg.new" &amp;&amp; mv "$cfg.new" "$cfg" &amp;&amp; chmod 600 "$cfg"
+ssh -t genesis-val 'sudo bash /root/server-setup.sh --confirm'</code></pre>
+      </div>
+      <div class="check"><span><code>ssh -G genesis-val | grep '^port '</code> → <code>port 2222</code>, and the confirm says <code>confirmed by jo</code>.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>13.5 · 3. Only then: close the old port (workstation)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh -t genesis-val 'sudo ufw delete limit 22/tcp'</code></pre>
+      </div>
+      <div class="check"><span><code>ssh -t genesis-val 'sudo ufw status'</code> → your new port, 80 and 443, and no 22. (With <code>SSH_RATE_LIMIT="no"</code> the old rule is <code>allow 22/tcp</code>: delete that one instead.)</span></div>
+
+      <h3 id="by-hand">13.6 · The minimum by hand, without the script</h3>
+      <p>On a host where you cannot run the script yet, four blocks give you the core of sections 5 and 13: a named admin account with your reviewed keys, a test, then key-only SSH without root. There is no undo timer by hand, which is why the test comes before the lock. Copy <code>admin_keys.pub</code> and <code>server-setup.conf</code> to <code>/root/</code> first (A5 steps 1 and 2), then paste the blocks into a root shell (<code>ssh genesis-val-root</code>), one at a time. Step 3 uses the script's own file name, so a later run replaces it with the full drop-in from 13.3 instead of leaving two files that disagree.</p>
+      <div class="code-block">
+        <div class="code-title"><span>13.6 · 0. Your admin name, from the settings file (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>. /root/server-setup.conf &amp;&amp; ADMIN="$ADMIN_USER" &amp;&amp; echo "admin: $ADMIN"</code></pre>
+      </div>
+      <div class="check"><span>it prints <code>admin: jo</code> with your admin name. Nothing after the colon? Stop, and write the settings file first (A5 step 1).</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>13.6 · 1. Admin account with the reviewed keys (same root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>adduser --disabled-password --gecos '' "$ADMIN"
+apt-get update &amp;&amp; apt-get install -y sudo
+groupadd -f sshusers &amp;&amp; usermod -aG sudo,sshusers "$ADMIN"
+install -d -m 700 -o "$ADMIN" -g "$ADMIN" /home/"$ADMIN"/.ssh
+install -m 600 -o "$ADMIN" -g "$ADMIN" /root/admin_keys.pub /home/"$ADMIN"/.ssh/authorized_keys
+passwd "$ADMIN"                 # for sudo only: SSH will not accept passwords</code></pre>
+      </div>
+      <div class="check"><span>it ends with <code>passwd: password updated successfully</code>.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>13.6 · 2. Test in a NEW terminal (workstation), keep the root session open</span><button class="copy-btn">Copy</button></div>
+        <pre><code>ssh -t genesis-val 'sudo -v &amp;&amp; echo "key and sudo OK"'</code></pre>
+      </div>
+      <div class="check"><span>sudo asks for the password you just set, then <code>key and sudo OK</code>.</span></div>
+      <div class="code-block">
+        <div class="code-title"><span>13.6 · 3. Only then: key-only SSH, no root login (root shell)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>( umask 077; printf '%s\n' 'PermitRootLogin no' 'PasswordAuthentication no' \
+    'KbdInteractiveAuthentication no' 'AuthorizedKeysFile .ssh/authorized_keys' \
+    &gt; /etc/ssh/sshd_config.d/10-server-baseline.conf )
+if sshd -t; then systemctl reload ssh
+else rm -f /etc/ssh/sshd_config.d/10-server-baseline.conf; echo "sshd rejected it; file removed"; fi</code></pre>
+      </div>
+      <div class="check"><span>in a NEW terminal, <code>ssh genesis-val true</code> works and <code>ssh genesis-val-root true</code> → <code>Permission denied (publickey)</code>. Only then close the root session.</span></div>
+      <p>Why it differs from the short version you may have seen:</p>
+      <div class="table-wrap">
+        <table class="facts">
+          <tr><th><code>passwd</code> last</th><td><code>passwd</code> reads the new password from the terminal and throws away input that is already waiting. Lines pasted after it are swallowed as the password or lost, so the rest of the block would silently not run.</td></tr>
+          <tr><th>Reviewed list</th><td><code>/root/admin_keys.pub</code> instead of root's <code>authorized_keys</code>, because root's file may hold keys nobody chose (5.0).</td></tr>
+          <tr><th><code>sshusers</code></th><td>The script's drop-in lets only this group log in (<code>AllowGroups</code>). Joining it now means the account keeps working when the script runs later.</td></tr>
+          <tr><th>Test first</th><td>A typo in step 1 plus a closed root login is a lockout. Step 3 waits until step 2 works.</td></tr>
+          <tr><th><code>umask 077</code></th><td>The drop-in is created mode 600, root only, like the script's (audit check SE).</td></tr>
+          <tr><th><code>AuthorizedKeysFile</code></th><td>Debian's sshd also reads <code>authorized_keys2</code> by default, a second key file that nobody reviews. This line turns it off (SF).</td></tr>
+          <tr><th>Rollback</th><td><code>sshd -t &amp;&amp; systemctl reload ssh</code> alone leaves a rejected file in place, and sshd will not start with it at the next reboot. Removing it keeps the old, working configuration.</td></tr>
+        </table>
+      </div>
+      <p>Tested on Debian 12 and 13: the account gets exactly the reviewed keys, <code>sshd -T</code> shows the four settings in effect, and a file with an invalid line is removed again. Step 3 is the short version of B10, so the audit keeps flagging what it leaves out, for example the weak MACs Debian still allows (S7), MaxAuthTries (S5) and AllowGroups (SB), until the script itself has run.</p>
+    </section>
+
+    <!-- ============================================================ 14 RUN + AUDIT -->
+    <section id="run">
+      <div class="section-title">
+        <div class="num">14</div>
+        <h2>Run, audit and keep the evidence</h2>
+      </div>
+      <p>The first run starts from your workstation (A5). Every later run happens on the server, as your admin: <code>ssh genesis-val</code>, then one of these.</p>
+      <div class="code-block">
+        <div class="code-title"><span>14 · On the server, as your admin</span><button class="copy-btn">Copy</button></div>
+        <pre><code>sudo bash /root/server-setup.sh             # apply, then audit (safe to repeat)
+sudo bash /root/server-setup.sh --confirm   # keep a new SSH change: only from a NEW login (section 13)
+sudo bash /root/server-setup.sh --audit     # check only, change nothing; exit code 1 if anything FAILs
+sudo bash /root/server-setup.sh --help
+sudo ls /var/log/server-baseline/           # reports, run logs, earlier key lists and SSH files: root only</code></pre>
+      </div>
+      <div class="check"><span>the last command lists <code>audit-…txt</code> reports, one <code>apply-…log</code> per run and <code>ssh-confirm.log</code>.</span></div>
+
+      <h3>14.1 · What a report looks like</h3>
+      <p>Each report starts with the host, the time in UTC, the OS, kernel and machine type, the SHA-256 of the script that produced it, the settings file and the settings it ran with, and whether an SSH change is waiting for confirmation. Then one line per check. When a check does not pass, the line below it says why and usually what to type. This is the layout; your values will differ:</p>
+      <div class="code-block">
+        <div class="code-title"><span>/var/log/server-baseline/audit-20261204T143107Z.txt (layout)</span></div>
         <pre><code>server-setup.sh baseline audit
 host:    genesis-val
-date:    2026-12-01T12:00:00Z
-os:      Debian GNU/Linux 13 (trixie), kernel 6.12.…
-script:  &lt;sha256 of server-setup.sh&gt;  /root/server-setup.sh
-mode:    audit    settings: ADMIN_USER=joe ADMIN_KEYS_FILE=/root/admin_keys.pub HARDEN_SSH=yes SSH_PORT=22
+date:    2026-12-04T14:31:07Z
+os:      Debian GNU/Linux 13 (trixie), kernel 6.12.…, x86_64 (amd64)
+script:  &amp;lt;sha256 of server-setup.sh&amp;gt;  /root/server-setup.sh
+conf:    /root/server-setup.conf
+mode:    confirm    ADMIN_USER=jo ADMIN_KEYS_FILE=/root/admin_keys.pub HARDEN_SSH=yes SSH_PORT=22 GO_VERSION=1.24.13
+ssh:     no change waiting for confirmation
 
 [System]
 PASS  A1   Debian 12 or 13 (receives security updates)
 WARN  A5   running the newest installed kernel
-           -&gt; running 6.12.…, installed 6.12.…: reboot
+           -&amp;gt; running 6.12.…, installed 6.12.…: reboot
 …
 [SSH]
 PASS  S1   password login off
@@ -1599,11 +1933,14 @@ PASS  S2   root login off
 [Accounts]
 …
 INFO  U8   SSH keys that can log in (inventory)
-           -&gt; joe  authorized_keys  256 SHA256:…  joe@workstation-20261201 (ED25519)
-           -&gt; joe  authorized_keys  256 SHA256:…  joe@yubikey (ED25519-SK)
+           -&amp;gt; jo  authorized_keys  256 SHA256:…  jo@laptop-20261204 (ED25519)
+           -&amp;gt; jo  authorized_keys  256 SHA256:…  jo@yubikey (ED25519-SK)
 PASS  U9   no weak or legacy SSH keys
 …
-Result: 46 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
+[Go toolchain]
+PASS  G1   Go as configured: version, root-owned, on PATH
+…
+Result: 47 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
       </div>
       <div class="table-wrap">
         <table class="matrix">
@@ -1618,7 +1955,7 @@ Result: 46 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
         </table>
       </div>
 
-      <h3>12.2 · The 54 checks</h3>
+      <h3>14.2 · The 55 checks</h3>
       <p>The reference is the CIS Debian Linux Benchmark, Level 1 Server profile, where it fits a validator host, plus controls specific to validators. This is a readiness baseline, not a certification.</p>
       <div class="table-wrap">
         <table class="matrix stack">
@@ -1631,44 +1968,53 @@ Result: 46 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
             <tr><td><code>U1–U9</code></td><td>Accounts</td><td>only root has UID 0, no empty passwords, admin account ready, no passwordless sudo, sudo pty and log, password length 14+, banner without OS details, inventory of every key that can log in, no DSA, short RSA or legacy <code>authorized_keys2</code> keys</td></tr>
             <tr><td><code>K1–K2, L1–L3</code></td><td>Kernel, logging</td><td>sysctl baseline, core dumps off, persistent journal, auditd (Level 2) and AIDE (optional here)</td></tr>
             <tr><td><code>N1–N5</code></td><td>nginx</td><td>keyring holds only allow-listed keys, key valid 90+ days, nginx comes from nginx.org, version hidden, catch-all server</td></tr>
+            <tr><td><code>G1</code></td><td>Go</td><td><code>/usr/local/go</code> holds <code>GO_VERSION</code>, belongs to root and is writable by root only (it builds your node), and <code>/etc/profile.d/golang.sh</code> puts it on the PATH</td></tr>
             <tr><td><code>M1–M4</code></td><td>Storage</td><td>network mounts have nofail and nosuid,nodev; sshfs allow_other has default_permissions; credential files root-only</td></tr>
             <tr><td><code>D1, V1</code></td><td>Containers, validator</td><td>no rootful Docker daemon; <code>priv_validator_key.json</code> and <code>node_key.json</code> mode 600</td></tr>
           </tbody>
         </table>
       </div>
 
-      <h3>12.3 · Keeping the evidence</h3>
+      <h3>14.3 · Keeping the evidence</h3>
       <ol class="rules">
-        <li><strong>After every change:</strong> the apply run writes its own audit report and a full log of what it did.</li>
-        <li><strong>Monthly:</strong> run <code>--audit</code> from cron (below) or from Ansible across all hosts (section 13).</li>
-        <li><strong>Off the host:</strong> copy the reports somewhere the server cannot rewrite, for example with restic (11.0). A report kept only on the machine it describes is weak evidence.</li>
-        <li><strong>Version:</strong> keep the script in git. The checksum in each report then points to the exact version that produced it.</li>
+        <li><strong>After every change:</strong> each run writes its own audit report and a full log of what it did. After an SSH change, the report from the <code>--confirm</code> run is the one that shows the final state.</li>
+        <li><strong>Monthly:</strong> run <code>--audit</code> from cron (below) or from Ansible across all hosts (section 15).</li>
+        <li><strong>Off the host:</strong> copy the reports somewhere the server cannot rewrite, for example with restic (12.2). A report kept only on the machine it describes is weak evidence.</li>
+        <li><strong>Version:</strong> keep the script, your <code>server-setup.conf</code> and <code>admin_keys.pub</code> in git. The checksum in each report then points to the exact version that produced it.</li>
       </ol>
       <div class="code-block">
-        <div class="code-title"><span>/etc/cron.d/server-baseline-audit (monthly, 1st at 06:17)</span><button class="copy-btn">Copy</button></div>
-        <pre><code>17 6 1 * * root bash /root/server-setup.sh --audit &gt;/dev/null 2&gt;&amp;1 || logger -t server-baseline -p auth.warning "audit found a FAIL, see /var/log/server-baseline/"</code></pre>
+        <div class="code-title"><span>14.3 · Monthly audit, 1st of the month at 06:17 (root shell: sudo -i)</span><button class="copy-btn">Copy</button></div>
+        <pre><code>echo '17 6 1 * * root bash /root/server-setup.sh --audit &gt;/dev/null 2&gt;&amp;1 || logger -t server-baseline -p auth.warning "audit found a FAIL, see /var/log/server-baseline/"' &gt; /etc/cron.d/server-baseline-audit</code></pre>
       </div>
-      <p>The report is written either way. The <code>logger</code> part leaves a warning in the journal when a check fails, where monitoring can pick it up: <code>journalctl -t server-baseline</code>.</p>
+      <div class="check"><span><code>cat /etc/cron.d/server-baseline-audit</code> → that one line. The report is written either way; the <code>logger</code> part leaves a warning in the journal when a check fails, where monitoring can pick it up: <code>journalctl -t server-baseline</code>.</span></div>
 
-      <h3>12.4 · How it was tested</h3>
-      <p>The script passes <code>shellcheck</code>. The signing-key check refused a forged key that the first version accepted, kept only the allowed key from a mixed file, refused an expired key and warned about one close to expiry. The scoped pin was tested against a local test repository. The nginx changes were tested on nginx 1.30.8 from nginx.org together with the rpc-nginx site. The SSH changes were tested on OpenSSH 9.2 (Debian 12) and 10.0 (Debian 13): <code>sshd -t</code> accepts the drop-in, every SSH audit check passes afterwards, the lockout guards and the rollback work. The key list was tested the same way: a reviewed list is installed once and left alone on the next run, a changed list replaces the old one and keeps it as evidence, a private key or a broken line is refused, and keys in <code>authorized_keys2</code> are named before phase 2 stops reading them. Two full runs in a Debian 13 container, with apt and downloads stubbed, completed, and the second run changed nothing. Not tested: a complete run on a real VPS, because the test sandbox has no access to Debian's mirrors. Run it on a fresh test server first.</p>
+      <h3>14.4 · How it was tested</h3>
+      <p>The script passes <code>shellcheck</code>. The signing-key check refused a forged key that the first version accepted, kept only the allowed key from a mixed file, refused an expired key and warned about one close to expiry. The scoped pin was tested against a local test repository, and the nginx changes on nginx 1.30.8 from nginx.org together with the rpc-nginx site. The SSH settings were tested on OpenSSH 9.2 (Debian 12) and 10.0 (Debian 13): <code>sshd -t</code> accepts the drop-in and every SSH audit check passes afterwards. The key list: a reviewed list is installed once and left alone on the next run, a changed list replaces the old one and keeps it as evidence, a private key or a broken line is refused.</p>
+      <p>A run of the previous version on a real VPS completed every step; its one FAIL was S2, root's key login still open, because nothing had asked for the admin's sudo password. That led to this version. Its new parts were tested in a Debian 13 container with systemd, a real sshd and sudo, and again on Debian 12, with apt and downloads stubbed:</p>
+      <ul class="rules">
+        <li><strong>One run, then confirm:</strong> started from a workstation account with the A4 short names and A5's commands, the run asked for the sudo password on the terminal, closed root login and printed the confirm command; <code>--confirm</code> from a new login as the admin kept the change. Confirming from the old session, as root, or with no change waiting was refused or reported. Without a confirmation the timer put the old settings back on time; after a simulated reboot the next run gave the change a new window, and that ran out too. A run without a terminal kept root key-only and named what was missing.</li>
+        <li><strong>Go:</strong> checksum against a go.dev-style list, a wrong pin, a damaged download, a version go.dev does not list and an unreachable go.dev each stopped before <code>/usr/local/go</code> changed; a version change swapped it whole, and the PATH worked for root, the admin and a new account. On a simulated arm64 machine the arm64 file was chosen; a 32-bit ARM board, and a 64-bit kernel with 32-bit Debian, were refused at the start.</li>
+        <li><strong>Settings file:</strong> refused when not owned by root, writable by others, with an unknown name, a value with <code>$</code> or quotes, or <code>"yse"</code> for yes.</li>
+      </ul>
+      <p>Not tested here: a real download from go.dev, which the test sandbox cannot reach (the run checks every download against go.dev's own checksum list), and a complete run of this version on a real VPS. Run it on a fresh test server first.</p>
 
       <div class="checklist">
         <label class="check-item"><input type="checkbox" /> <span>The server's host key fingerprint matched the one in the provider's console on first connect (A0).</span></label>
-        <label class="check-item"><input type="checkbox" /> <span>Every key in the inventory (5.0, audit U8) belongs to a person and machine I can name, and my reviewed key list (A1b) is kept with the script.</span></label>
-        <label class="check-item"><input type="checkbox" /> <span>I log in as my admin account with my key, in a new terminal, and <code>sudo -v</code> works.</span></label>
-        <label class="check-item"><input type="checkbox" /> <span>After phase 2: <code>ssh root@…</code> and password logins are refused.</span></label>
-        <label class="check-item"><input type="checkbox" /> <span><code>sudo bash server-setup.sh --audit</code> ends with 0 FAIL, and I can explain every WARN.</span></label>
+        <label class="check-item"><input type="checkbox" /> <span>Every key in the inventory (5.0, audit U8) belongs to a person and machine I can name, and my reviewed key list (A1b) is kept with the script and its settings.</span></label>
+        <label class="check-item"><input type="checkbox" /> <span>The run ended with ONE MORE STEP, and I confirmed from a new terminal in time: <code>confirmed by …</code> (section 13).</span></label>
+        <label class="check-item"><input type="checkbox" /> <span><code>ssh genesis-val-root true</code> is refused, and <code>ssh genesis-val</code> plus <code>sudo -v</code> work.</span></label>
+        <label class="check-item"><input type="checkbox" /> <span><code>go version</code> in a new login shows the version my chain release needs (section 7).</span></label>
+        <label class="check-item"><input type="checkbox" /> <span><code>sudo bash /root/server-setup.sh --audit</code> ends with 0 FAIL, and I can explain every WARN.</span></label>
         <label class="check-item"><input type="checkbox" /> <span>CometBFT RPC, REST, gRPC, EVM and metrics listen on <code>127.0.0.1</code> unless intentionally exposed (P2).</span></label>
         <label class="check-item"><input type="checkbox" /> <span>Every network mount in <code>/etc/fstab</code> has <code>nofail,nosuid,nodev</code>, and credentials are in mode 600 files.</span></label>
         <label class="check-item"><input type="checkbox" /> <span>Reports are copied off the host, and the monthly audit is scheduled.</span></label>
       </div>
     </section>
 
-    <!-- ============================================================ 13 ANSIBLE -->
+    <!-- ============================================================ 15 ANSIBLE -->
     <section id="ansible">
       <div class="section-title">
-        <div class="num">13</div>
+        <div class="num">15</div>
         <h2>A note on Ansible</h2>
       </div>
 
@@ -1685,11 +2031,13 @@ Result: 46 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
           <tr><th>B1 updates</th><td><code>ansible.builtin.apt</code> with <code>update_cache: true</code> and <code>upgrade: dist</code></td></tr>
           <tr><th>B2 nginx repo</th><td><code>ansible.builtin.get_url</code> for the key, a fingerprint check task, <code>ansible.builtin.deb822_repository</code> with <code>signed_by</code>, <code>copy</code> for the pin file</td></tr>
           <tr><th>B3 ufw</th><td><code>community.general.ufw</code>, with the port list per host group</td></tr>
-          <tr><th>B4 accounts</th><td><code>ansible.builtin.user</code>, and <code>ansible.posix.authorized_key</code>, so adding or revoking a workstation key is one change for all hosts</td></tr>
-          <tr><th>B5 sshd drop-in</th><td><code>template</code> with <code>validate: sshd -t -f %s</code> and a handler that reloads <code>ssh</code></td></tr>
-          <tr><th>B7 sysctl</th><td><code>ansible.posix.sysctl</code>, one task per setting</td></tr>
+          <tr><th>B4 accounts</th><td><code>ansible.builtin.user</code>, and <code>ansible.posix.authorized_key</code>, so adding or revoking a workstation key is one change for all hosts; the sudo password as a hash from <code>ansible-vault</code></td></tr>
+          <tr><th>B5 logging</th><td><code>copy</code> for the journald drop-in, with a handler that restarts <code>systemd-journald</code></td></tr>
+          <tr><th>B6 sysctl</th><td><code>ansible.posix.sysctl</code>, one task per setting</td></tr>
+          <tr><th>B7 Go</th><td><code>ansible.builtin.get_url</code> with <code>checksum: sha256:…</code> from go.dev's list, then remove the old <code>/usr/local/go</code> and <code>unarchive</code> (never unpack over an old version), and <code>copy</code> for <code>/etc/profile.d/golang.sh</code></td></tr>
           <tr><th>B9 mounts</th><td><code>ansible.posix.mount</code>, credentials from <code>ansible-vault</code></td></tr>
-          <tr><th>B10 audit</th><td><code>ansible all -b -m ansible.builtin.script -a "server-setup.sh --audit"</code>: one report per host, and a failed task wherever a check FAILs</td></tr>
+          <tr><th>B10 sshd drop-in</th><td><code>template</code> with <code>validate: sshd -t -f %s</code> and a handler that reloads <code>ssh</code>, then <code>meta: reset_connection</code> and <code>ansible.builtin.ping</code>: the play proves that a new login works, like <code>--confirm</code> does by hand. Keep the provider's console at hand for the first host.</td></tr>
+          <tr><th>B11 audit</th><td><code>ansible all -b -m ansible.builtin.script -a "server-setup.sh --audit"</code>: one report per host, and a failed task wherever a check FAILs</td></tr>
         </table>
       </div>
       <p>
@@ -1714,7 +2062,7 @@ Result: 46 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
 
     <div class="footer">
       Built for GenesisL1 operators: secure the access, install deliberately, open only what you can name, and keep the proof.
-      <br />Companion script: <a href="server-setup.sh"><code>server-setup.sh</code></a> in this folder. nginx steps follow nginx.org's Debian instructions; key fingerprint <code>573BFD6B…BF62</code>. Controls follow the CIS Debian Linux Benchmark, Level 1 Server, where it fits.
+      <br />Companion script: <a href="server-setup.sh"><code>server-setup.sh</code></a> in this folder; your settings go in <code>server-setup.conf</code> next to it (A5). nginx steps follow nginx.org's Debian instructions; key fingerprint <code>573BFD6B…BF62</code>. Go comes from go.dev, checked against its published checksums. Controls follow the CIS Debian Linux Benchmark, Level 1 Server, where it fits.
       <br />Press <span class="kbd">Copy</span> on any command block to copy it to your clipboard.
     </div>
   </main>
