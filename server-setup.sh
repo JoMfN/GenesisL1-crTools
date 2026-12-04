@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  server-setup.sh — guided, security-baselined install of a Debian server
-#  Target: Debian 12 "bookworm" and Debian 13 "trixie" (amd64 / arm64)
+#  Target: Debian 12 "bookworm" and Debian 13 "trixie", on amd64 (x86_64)
+#          or arm64 (aarch64). Any other architecture stops at the start.
 #  Context: GenesisL1 validator, sentry, backup and RPC hosts
 #
-#  Companion guide: server-setup-guide.html (same folder). Section numbers
-#  (A1, B3, ...) match between the two.
+#  Companion guide: server-setup-guide.html (same folder). Step names
+#  (A1, B3, ...) match between the two, and the guide follows the order in
+#  which this script runs.
 #
 #  USAGE
 #  -----
-#    sudo bash server-setup.sh            apply the baseline, then audit it
-#    sudo bash server-setup.sh --audit    change nothing: only check and report
+#    sudo bash server-setup.sh             apply the baseline, then audit it
+#    sudo bash server-setup.sh --confirm   confirm new SSH settings, from a NEW login (B10)
+#    sudo bash server-setup.sh --audit     change nothing: only check and report
 #    bash server-setup.sh --help
+#
+#  Your settings go in server-setup.conf next to this script (B0), so you
+#  never edit the script itself.
 #
 #  Every run writes a PASS / WARN / FAIL report to /var/log/server-baseline/.
 #  That report is your compliance evidence: host, date, the checksum of this
@@ -21,21 +27,23 @@
 #  ---------------------
 #  * PART A runs on YOUR WORKSTATION (laptop/desktop), not on the server.
 #    It is written as comments, so you can copy the commands one by one.
-#  * PART B runs ON THE SERVER, as root.
+#  * PART B runs ON THE SERVER, as root, top to bottom: B1, B2, ... B11.
 #  * Sections marked [ACTIVE] run by default. Sections marked [OPTIONAL] are
 #    commented out on purpose: read them, then use what you need. Optional
 #    snippets are plain shell: paste them into a root shell as they are; they
 #    do not need this script's helper functions.
 #
-#  TWO-PHASE HARDENING (so you never lock yourself out)
-#  ----------------------------------------------------
-#    Phase 1  Set ADMIN_USER below and run the script as root. It creates your
-#             named sudo account and copies root's SSH keys to it.
-#             Then give that account a sudo password:   passwd <ADMIN_USER>
-#    Test     In a NEW terminal: log in as ADMIN_USER and run "sudo -v".
-#    Phase 2  Set HARDEN_SSH="yes" and run the script again (sudo bash ...).
-#             Password and root logins are switched off. The audit at the end
-#             should now show no FAIL; any FAIL line says what is still missing.
+#  ONE RUN, THEN CONFIRM (so you never lock yourself out)
+#  ------------------------------------------------------
+#    Run      With ADMIN_USER set, run the script as root with a terminal
+#             (ssh -t). It asks once for the admin's sudo password, installs
+#             everything, and as its LAST step (B10) closes root login and
+#             password login.
+#    Confirm  Within 15 minutes, from a NEW terminal, log in as the admin:
+#               ssh -t genesis-val 'sudo bash /root/server-setup.sh --confirm'
+#             That login proves your key works; sudo proves your password.
+#    No confirmation? After 15 minutes the SSH settings go back to how they
+#             were, so a mistake can never lock you out for good.
 #
 #  IDEMPOTENCY
 #  -----------
@@ -45,7 +53,7 @@
 #    - write_file            (only rewrites a file when its content changed)
 #    - ensure_line           (only appends a line if it is not there yet)
 #    - ufw allow / limit     (ufw itself skips rules that already exist)
-#  So it is safe to re-run after you change a setting at the top.
+#  So it is safe to re-run after you change a setting.
 #
 #  REFERENCE
 #  ---------
@@ -55,7 +63,6 @@
 #  deliberately deviates, the comment says why.
 # =============================================================================
 
-
 # =============================================================================
 #  PART A — ON YOUR WORKSTATION: SSH keys, and checking you reach the right server
 # =============================================================================
@@ -63,6 +70,12 @@
 #  Why keys? A password can be guessed; an Ed25519 private key cannot (2^128
 #  work). The private key never leaves your machine; the server only stores
 #  the public half in ~/.ssh/authorized_keys.
+#
+#  Set two values ONCE, in the terminal you use for all of Part A. Every
+#  command below reads them, so there is nothing else to fill in:
+#    SERVER_IP=203.0.113.10     # your server's IP address, from the provider's panel
+#    ADMIN=jo                   # your admin account name on the server
+#  Check:  echo "$ADMIN@$SERVER_IP"        → your name and your server's IP
 #
 #  A0. Check the server's identity on the FIRST connection.
 #      SSH asks "The authenticity of host ... can't be established. ED25519 key
@@ -76,17 +89,19 @@
 #  A1. Generate a key pair (one per workstation, or one per purpose).
 #      -t ed25519 : modern, short, fast elliptic-curve key
 #      -a 100     : 100 KDF rounds, slows down brute force on the passphrase
-#      -C         : a comment so you recognise the key later in authorized_keys
+#      -C         : a comment so you recognise the key later; filled in for you
+#                   from your login name, this computer's name and today's date
 #      -f         : file name; keeps per-server or per-role keys apart
 #
-#    ssh-keygen -t ed25519 -a 100 -C "joe@workstation-$(date +%Y%m%d)" -f ~/.ssh/id_ed25519_genesis
+#    ssh-keygen -t ed25519 -a 100 -C "$USER@$(hostname)-$(date +%Y%m%d)" -f ~/.ssh/id_ed25519_genesis
 #
 #      Always set a passphrase. ssh-agent remembers it for your session:
 #    eval "$(ssh-agent -s)"
 #    ssh-add ~/.ssh/id_ed25519_genesis
+#      Check:  ssh-add -l      → one line ending in (ED25519)
 #
 #      Hardware-backed alternative (YubiKey / FIDO2, OpenSSH >= 8.2):
-#    # ssh-keygen -t ed25519-sk -O resident -O verify-required -C "joe@yubikey"
+#    # ssh-keygen -t ed25519-sk -O resident -O verify-required -C "$USER@yubikey"
 #
 #  A1b. Organise your keys BEFORE anything else. Decide which keys may log in
 #      as you, and keep exactly those in one list: one PUBLIC key per line,
@@ -95,51 +110,74 @@
 #
 #    cat ~/.ssh/id_ed25519_genesis.pub > admin_keys.pub      # this workstation
 #    # cat laptop.pub yubikey.pub >> admin_keys.pub          # your other machines
-#    ssh-keygen -lf admin_keys.pub     # one line per key: bits, fingerprint, comment, type
+#      Check:  ssh-keygen -lf admin_keys.pub   → one line per key: bits, fingerprint, comment, type
 #      Never put a private key in it (no "-----BEGIN ... PRIVATE KEY-----").
-#      Set ADMIN_KEYS_FILE in B0 and the script installs this list for your
-#      admin account (B4); without it, root's keys are copied as they are.
+#      A5 sends the list along; the script installs it for your admin
+#      account (B4). Without it, root's keys are copied as they are.
 #
 #  A2. Copy the PUBLIC key to the server. A new VPS usually gives you root
 #      with a password; this is the only time you use it.
 #
-#    ssh-copy-id -i ~/.ssh/id_ed25519_genesis.pub root@203.0.113.10
-#    # custom port:   ssh-copy-id -i ~/.ssh/id_ed25519_genesis.pub -p 2222 root@203.0.113.10
+#    ssh-copy-id -i ~/.ssh/id_ed25519_genesis.pub root@"$SERVER_IP"
 #
-#      No ssh-copy-id (e.g. Windows PowerShell)? Do the same by hand:
-#    # type $env:USERPROFILE\.ssh\id_ed25519_genesis.pub | ssh root@203.0.113.10 \
+#      No ssh-copy-id (e.g. Windows PowerShell, with $SERVER_IP set there too)?
+#    # type $env:USERPROFILE\.ssh\id_ed25519_genesis.pub | ssh root@$SERVER_IP \
 #    #   "umask 077; mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
 #
-#  A3. Test the key in a NEW terminal, and keep the old session open until
-#      it works. This is the single most important habit in server admin.
+#  A3. Test the key in a NEW terminal (set SERVER_IP there too), and keep the
+#      old session open until it works. The most important habit in server admin.
 #
-#    ssh -i ~/.ssh/id_ed25519_genesis -o PasswordAuthentication=no root@203.0.113.10
+#    ssh -i ~/.ssh/id_ed25519_genesis -o PasswordAuthentication=no root@"$SERVER_IP" true && echo "key login OK"
+#      Check: prints "key login OK" and never asks for a password.
 #
-#  A4. Give the server a short name in ~/.ssh/config on the workstation.
-#      After phase 1 of PART B, change "User root" to your ADMIN_USER.
+#  A4. Two short names in ~/.ssh/config, written for you from SERVER_IP and ADMIN:
+#      genesis-val-root  logs in as root; only until B10 closes root login
+#      genesis-val       logs in as your admin account; from then on
+#      They go at the TOP of the file: ssh uses the first entry that matches,
+#      so they also win over an older genesis-val entry.
 #
-#    # Host genesis-val
-#    #     HostName 203.0.113.10
-#    #     User root               # later: User joe
-#    #     Port 22
-#    #     IdentityFile ~/.ssh/id_ed25519_genesis
-#    #     IdentitiesOnly yes
-#    #     ServerAliveInterval 30
+#    touch ~/.ssh/config                  # creates it if you have none yet
+#    if ! grep -qx 'Host genesis-val-root' ~/.ssh/config; then
+#      { cat <<EOF
+#    Host genesis-val-root
+#        HostName $SERVER_IP
+#        User root
+#        IdentityFile ~/.ssh/id_ed25519_genesis
+#        IdentitiesOnly yes
 #
-#  A5. Copy this script to the server, check it arrived unchanged, run it:
+#    Host genesis-val
+#        HostName $SERVER_IP
+#        User $ADMIN
+#        Port 22
+#        IdentityFile ~/.ssh/id_ed25519_genesis
+#        IdentitiesOnly yes
+#        ServerAliveInterval 30
 #
-#    sha256sum server-setup.sh                      # note the value
-#    scp server-setup.sh admin_keys.pub genesis-val:/root/
-#    ssh genesis-val 'sha256sum /root/server-setup.sh'   # must be the same value
-#    ssh genesis-val 'bash /root/server-setup.sh'
-#      (phase 2, as your admin user; -t lets sudo ask for your password:
-#       ssh -t genesis-val 'sudo bash /root/server-setup.sh')
+#    EOF
+#        cat ~/.ssh/config; } > ~/.ssh/config.new && mv ~/.ssh/config.new ~/.ssh/config && chmod 600 ~/.ssh/config
+#    fi
+#      Check:  ssh -G genesis-val | grep -E '^(hostname|user|port) '   → your IP, your admin name, 22
+#
+#  A5. Your settings, then copy and run. The settings file is written from
+#      ADMIN for you; the script reads it (B0), so you never edit the script.
+#
+#    printf 'ADMIN_USER="%s"\nADMIN_KEYS_FILE="/root/admin_keys.pub"\n' "$ADMIN" > server-setup.conf
+#      Check:  cat server-setup.conf    → ADMIN_USER="jo" and ADMIN_KEYS_FILE="/root/admin_keys.pub"
+#    sha256sum server-setup.sh                                  # note the value
+#    scp server-setup.sh server-setup.conf admin_keys.pub genesis-val-root:/root/
+#    ssh genesis-val-root 'sha256sum /root/server-setup.sh'     # Check: the same value
+#    ssh -t genesis-val-root 'bash /root/server-setup.sh'       # -t: it asks for your sudo password
+#
+#      The run ends by closing root login (B10). Confirm from a NEW terminal
+#      within 15 minutes, or the SSH change undoes itself:
+#    ssh -t genesis-val 'sudo bash /root/server-setup.sh --confirm'
+#      Check:  ssh genesis-val-root true   → "Permission denied": root login is closed
 #
 #  A6. (Server-to-server) Backup host pulling from the validator via sshfs or
 #      rsync? Generate a SEPARATE key ON THE BACKUP HOST, without passphrase,
 #      and fence it in on the target's authorized_keys, for example:
 #    # from="198.51.100.7",no-agent-forwarding,no-port-forwarding,no-pty ssh-ed25519 AAAA... backup@host
-#      After phase 2 the backup account must also be in the "sshusers" group.
+#      Since B10 the account it logs in to must also be in the "sshusers" group.
 # =============================================================================
 
 
@@ -148,19 +186,31 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-#  B0. Settings — the only place you should need to edit
+#  B0. Settings
 # -----------------------------------------------------------------------------
-ADMIN_USER=""                 # your named sudo account, e.g. "joe" (empty = skip)
+#  These are the defaults. Do not edit them here: put your own values in
+#  server-setup.conf next to this script (A5 writes it for you), one
+#  NAME="value" per line, for example
+#      ADMIN_USER="jo"
+#      ADMIN_KEYS_FILE="/root/admin_keys.pub"
+#  The script then stays exactly as published (its checksum in the report
+#  still matches), and your settings survive an update of the script.
+ADMIN_USER=""                 # your named sudo account, e.g. "jo" (empty = none)
 ADMIN_KEYS_FILE=""            # reviewed list of public keys for ADMIN_USER (A1b), e.g. "/root/admin_keys.pub"; empty = copy root's keys
-SSH_PORT="22"                 # takes effect in sshd with HARDEN_SSH="yes" (B5)
+SSH_PORT="22"                 # sshd moves to this port in B10
 SSH_RATE_LIMIT="yes"          # ufw "limit": blocks an IP after 6 new SSH connections in 30 s
-HARDEN_SSH="no"               # phase 2: "yes" once login + sudo as ADMIN_USER works
+HARDEN_SSH="yes"              # B10, last step: close root login and password login
+SSH_CONFIRM_MINUTES="15"      # B10 undoes the SSH change unless you confirm in time; 0 = no undo (automation only)
 NGINX_CHANNEL="stable"        # "stable" (even minor, e.g. 1.30) or "mainline" (odd, e.g. 1.31)
 NGINX_SITES_LAYOUT="yes"      # add Debian-style sites-available/sites-enabled to nginx.org's nginx
 NGINX_HARDEN="yes"            # hide the version, refuse unknown host names (B2)
 ENABLE_UFW="yes"              # "no" installs ufw but leaves it disabled
 AUTO_SECURITY_UPDATES="yes"   # unattended-upgrades for Debian security fixes, no auto-reboot
-KERNEL_HARDENING="yes"        # network and kernel sysctl hardening (B7)
+KERNEL_HARDENING="yes"        # network and kernel sysctl hardening (B6)
+INSTALL_GO="yes"              # Go from go.dev into /usr/local/go, on every login's PATH (B7)
+GO_VERSION="1.24.13"          # GenesisL1 v1.6.2.1 builds with Go 1.23.12 to 1.25.x
+GO_SHA256_AMD64=""            # optional pin: the first run prints the checksum it verified
+GO_SHA256_ARM64=""            #   for this machine; paste it here to refuse anything else later
 INSTALL_MOUNT_TOOLS="yes"     # sshfs, davfs2, cifs-utils (B9)
 REPORT_DIR="/var/log/server-baseline"   # audit reports and apply logs
 
@@ -172,6 +222,11 @@ NGINX_KEY_FPRS=("573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62")
 # The key above expires on 2027-05-24; nginx.org extends it before then.
 # Warn this many days ahead, then re-run the script to fetch the new one.
 KEY_WARN_DAYS=90
+
+# Names server-setup.conf may set (anything else there is refused)
+SETTINGS_NAMES=(ADMIN_USER ADMIN_KEYS_FILE SSH_PORT SSH_RATE_LIMIT HARDEN_SSH SSH_CONFIRM_MINUTES
+  NGINX_CHANNEL NGINX_SITES_LAYOUT NGINX_HARDEN ENABLE_UFW AUTO_SECURITY_UPDATES KERNEL_HARDENING
+  INSTALL_GO GO_VERSION GO_SHA256_AMD64 GO_SHA256_ARM64 INSTALL_MOUNT_TOOLS REPORT_DIR KEY_WARN_DAYS)
 
 # -----------------------------------------------------------------------------
 #  Bash safety switches
@@ -239,6 +294,52 @@ ensure_line() {
 
 has_systemd() { [[ -d /run/systemd/system ]]; }
 
+# A terminal we can ask questions on (ssh -t, or the console). Without one
+# (plain "ssh host command", cron, Ansible) the script never prompts.
+have_tty() { { : </dev/tty; } 2>/dev/null; }
+
+# load_settings FILE — read NAME="value" lines from server-setup.conf.
+# Strict on purpose: only names from SETTINGS_NAMES, only plain quoted values
+# (no $, `, \ or "), and the file must belong to root and be writable only
+# by root, because this script runs as root.
+SETTINGS_FILE=""
+is_setting_name() { local k; for k in "${SETTINGS_NAMES[@]}"; do [[ "$k" == "$1" ]] && return 0; done; return 1; }
+load_settings() {
+  local f="$1" line name n=0
+  local re='^([A-Z0-9_]+)="([^"$`\\]*)"[[:space:]]*(#.*)?$'
+  local skip='^[[:space:]]*(#.*)?$'
+  [[ -f "$f" ]] || return 0
+  [[ "$(stat -c %u "$f")" == 0 ]] && (( (8#$(stat -c %a "$f") & 8#022) == 0 )) \
+    || die "$f must belong to root and be writable only by root:  chown root:root $f && chmod 644 $f"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    [[ "$line" =~ $skip ]] && continue
+    [[ "$line" =~ $re ]] || die "$f line $n: write each setting as NAME=\"value\""
+    name="${BASH_REMATCH[1]}"
+    is_setting_name "$name" || die "$f line $n: unknown setting $name"
+    printf -v "$name" '%s' "${BASH_REMATCH[2]}"
+  done <"$f"
+  SETTINGS_FILE="$f"
+}
+
+# Architecture. The kernel says x86_64 or aarch64 (uname -m); Debian and Go
+# call the same machines amd64 and arm64. Every architecture-specific
+# download in this script uses $ARCH. Anything else stops here, clearly,
+# instead of failing halfway with a download that does not exist.
+ARCH=""
+detect_arch() {
+  local m d
+  m="$(uname -m)"
+  case "$m" in
+    x86_64)        ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) die "unsupported architecture '$m'. This script supports x86_64 (amd64) and aarch64 (arm64) only." ;;
+  esac
+  d="$(dpkg --print-architecture 2>/dev/null || echo "$ARCH")"
+  [[ "$d" == "$ARCH" ]] \
+    || die "the kernel is $m but the installed system is '$d' (for example a 32-bit system on a 64-bit board). Install the 64-bit ($ARCH) Debian."
+}
+
 # apt-get update, then report signature problems. apt only WARNS when a
 # repository's signature is missing, expired or too weak, and then silently
 # ignores that repository, so we look for those warnings ourselves.
@@ -302,8 +403,8 @@ verify_signing_keys() {
 #
 #  "full-upgrade", not "upgrade": "apt-get upgrade" never installs NEW
 #  packages, and a Debian kernel security update often arrives as a new
-#  package (linux-image-6.x.y-NN-amd64). With plain "upgrade" that kernel fix
-#  would be "kept back" forever.
+#  package (linux-image-6.x.y-NN-amd64, or -arm64). With plain "upgrade" that
+#  kernel fix would be "kept back" forever.
 #  --force-confdef/--force-confold: if a package ships a new config file and
 #  you changed the old one, keep yours instead of stopping to ask.
 # -----------------------------------------------------------------------------
@@ -552,7 +653,7 @@ other_default_server() {
 #
 #  Lockout protection: SSH is allowed on SSH_PORT AND on every port sshd is
 #  listening on right now. So changing SSH_PORT before sshd itself has moved
-#  (B5) can never cut off your current way in.
+#  (B10) can never cut off your current way in.
 # -----------------------------------------------------------------------------
 apply_firewall() {
   log "B3. ufw firewall"
@@ -601,8 +702,9 @@ ssh_listen_ports() {
 #   ufw allow from 198.51.100.0/24 to any port 22 proto tcp comment 'SSH admin net'
 #   ufw delete limit 22/tcp
 #
-# Custom SSH port: set SSH_PORT, run phase 2 (B5), log in on the new port,
-# then remove the old rule:   ufw delete limit 22/tcp
+# Custom SSH port: set SSH_PORT in server-setup.conf and run the script (B10
+# moves sshd). Confirm from a login on the new port, then remove the old rule:
+#   ufw delete limit 22/tcp
 #
 # "Nginx Full" app profile: Debian's nginx ships ufw profiles, nginx.org's
 # does not — hence the plain port numbers above. List profiles: ufw app list
@@ -633,8 +735,9 @@ ssh_listen_ports() {
 #  B4. [ACTIVE] Accounts: named admin, sudo, password quality, login banner
 # =============================================================================
 #  Why a named admin instead of root? Every sudo command is then logged with
-#  a person's name, and root can be closed for SSH entirely (phase 2).
-#  The admin logs in with a key; the password is only for sudo.
+#  a person's name, and root can be closed for SSH entirely (B10).
+#  The admin logs in with a key; the password is only for sudo. Run the
+#  script with a terminal (ssh -t) and it asks for that password once, here.
 # -----------------------------------------------------------------------------
 apply_accounts() {
   log "B4. Accounts, sudo, password quality, login banner"
@@ -674,7 +777,7 @@ EOF
   printf '%s\n' "$banner" | write_file /etc/issue.net 0644 || true
   printf '%s\n\n' "$banner" | write_file /etc/issue 0644 || true
 
-  # Group that may log in over SSH after phase 2 (AllowGroups in B5).
+  # Group that may log in over SSH once B10 has run (AllowGroups).
   groupadd -f sshusers
 
   if [[ -n "$ADMIN_USER" ]]; then
@@ -694,10 +797,27 @@ EOF
     fi
     echo "SSH keys that can log in as $ADMIN_USER:"
     ssh-keygen -lf "$home/.ssh/authorized_keys" 2>/dev/null | sed 's/^/  /' || echo "  (none)"
-    if [[ "$(passwd -S "$ADMIN_USER" | awk '{print $2}')" != "P" ]]; then
-      warn "give $ADMIN_USER a sudo password now (min. 14 characters):   passwd $ADMIN_USER"
-    fi
+    ask_admin_password
   fi
+}
+
+# has_password USER — the account has a usable password (passwd -S says "P")
+has_password() { [[ "$(passwd -S "$1" 2>/dev/null | awk '{print $2}')" == "P" ]]; }
+
+# ask_admin_password — the admin needs a password for sudo; SSH never accepts
+# it. Asked once, on the terminal, only while the account has none. Without a
+# terminal (no "ssh -t", cron, Ansible) nothing is asked: B10 then keeps
+# root's key login open, and the audit says what is missing.
+ask_admin_password() {
+  has_password "$ADMIN_USER" && return 0
+  if have_tty; then
+    echo "asking for a sudo password for $ADMIN_USER (on the terminal, not logged)"
+    printf '\n%s\n%s\n' "Choose a sudo password for $ADMIN_USER: 14 or more characters, 3 kinds of a-z, A-Z, 0-9, symbols." \
+      "Only sudo asks for it. SSH logins use your key." >/dev/tty
+    passwd "$ADMIN_USER" </dev/tty >/dev/tty 2>&1 || true
+  fi
+  has_password "$ADMIN_USER" \
+    || warn "$ADMIN_USER has no sudo password yet, so B10 keeps root's key login open. Set one with  passwd $ADMIN_USER  and run this script again."
 }
 
 
@@ -731,7 +851,7 @@ install_admin_keys() {
 # key_inventory — every key that can log in, one line each:
 #   account  file  bits  fingerprint  comment  (type)
 # Reads authorized_keys and the legacy authorized_keys2, which Debian's sshd
-# also reads unless AuthorizedKeysFile says otherwise (B5 does).
+# also reads unless AuthorizedKeysFile says otherwise (B10 does).
 key_inventory() {
   local u home f
   while IFS=: read -r u _ _ _ _ home _; do
@@ -746,214 +866,7 @@ key_inventory() {
 
 
 # =============================================================================
-#  B5. [PHASE 2, guarded] SSH hardening
-# =============================================================================
-#  Runs only with HARDEN_SSH="yes". Guards against lockout:
-#   * root login is closed ("no") only when ADMIN_USER has a key, a sudo
-#     password and is in the sudo group; otherwise root keeps key-only login
-#     ("prohibit-password") and the audit shows a FAIL until you finish phase 1.
-#   * no account with a usable key = no hardening at all.
-#   * the new file is checked with "sshd -t" and removed again if sshd
-#     rejects it, so a typo can never stop sshd from starting at the next boot.
-#
-#  Crypto: only modern key exchange, ciphers and MACs. The lists are built
-#  from what the installed OpenSSH supports (ssh -Q), so the same script works
-#  on Debian 12 (OpenSSH 9.2) and Debian 13 (OpenSSH 10.0, which adds the
-#  post-quantum hybrid mlkem768x25519-sha256).
-#
-#  The file is a drop-in in /etc/ssh/sshd_config.d/. Debian includes those
-#  files at the TOP of sshd_config, and for sshd the FIRST value wins, so our
-#  settings beat later ones (e.g. a cloud provider's 50-cloud-init.conf).
-#  Exceptions: Port and ListenAddress ADD UP. If sshd_config itself has an
-#  uncommented "Port 22", sshd listens on 22 and on SSH_PORT. "sshd -T | grep
-#  ^port" shows what is really in effect.
-#  Undo: delete the file and run "systemctl reload ssh".
-# -----------------------------------------------------------------------------
-SSHD_DROPIN=/etc/ssh/sshd_config.d/10-server-baseline.conf
-
-# --- B4 + B5 by hand: the minimum, without this script -------------------------
-#  Paste into a root shell, one block at a time.
-#
-#  0) Keys first (A1b). Which keys can log in today? Every account, every key:
-# for f in /root/.ssh/authorized_keys* /home/*/.ssh/authorized_keys*; do
-#   [ -s "$f" ] && { echo "== $f"; ssh-keygen -lf "$f"; }
-# done
-#    Anything you cannot name goes. Then check your reviewed list:
-# ssh-keygen -lf /root/admin_keys.pub      # one line per key you meant to allow
-#
-#  1) The admin account, with the reviewed keys. passwd comes LAST in the
-#     block: it reads from the terminal, and lines pasted after it would be
-#     swallowed or thrown away.
-# ADMIN=jo
-# adduser --disabled-password --gecos '' "$ADMIN"
-# apt-get update && apt-get install -y sudo
-# groupadd -f sshusers && usermod -aG sudo,sshusers "$ADMIN"
-# install -d -m 700 -o "$ADMIN" -g "$ADMIN" /home/"$ADMIN"/.ssh
-# install -m 600 -o "$ADMIN" -g "$ADMIN" /root/admin_keys.pub /home/"$ADMIN"/.ssh/authorized_keys
-# passwd "$ADMIN"                 # for sudo only: SSH will not accept passwords
-#
-#  2) TEST in a NEW terminal:  ssh jo@203.0.113.10   then   sudo -v
-#
-#  3) Only then: key-only SSH, no root login. Same file name as phase 2, so a
-#     later run of this script replaces it with the full baseline. The file is
-#     removed again if sshd rejects it (a rejected file left in place would
-#     stop sshd at the next restart).
-# ( umask 077; printf '%s\n' 'PermitRootLogin no' 'PasswordAuthentication no' \
-#     'KbdInteractiveAuthentication no' 'AuthorizedKeysFile .ssh/authorized_keys' \
-#     > /etc/ssh/sshd_config.d/10-server-baseline.conf )
-# if sshd -t; then systemctl reload ssh
-# else rm -f /etc/ssh/sshd_config.d/10-server-baseline.conf; echo "sshd rejected it; file removed"; fi
-
-apply_ssh() {
-  log "B5. SSH hardening"
-  local root_login kex ciphers macs backup=""
-
-  if admin_ready; then
-    root_login="no"
-  elif has_ssh_key root; then
-    root_login="prohibit-password"
-    warn "root keeps key-only SSH until the admin account is ready: $(admin_missing)"
-    usermod -aG sshusers root
-  else
-    warn "neither ADMIN_USER nor root has an SSH key — skipping SSH hardening to avoid a lockout"
-    return 0
-  fi
-
-  # AllowGroups (below) locks out every account outside "sshusers". Name the
-  # accounts that have SSH keys but are not in the group, before it happens.
-  local u f
-  for u in $(key_accounts_outside_group); do
-    warn "account '$u' has SSH keys but is not in group sshusers; it cannot log in after this. If it should:  usermod -aG sshusers $u"
-  done
-  for f in /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys2; do
-    if [[ -s "$f" ]]; then
-      warn "$f is no longer read after this. Move keys you still need into authorized_keys next to it."
-    fi
-  done
-
-  kex="$(pick_supported "$(ssh -Q kex)" mlkem768x25519-sha256 sntrup761x25519-sha512 \
-          sntrup761x25519-sha512@openssh.com curve25519-sha256 curve25519-sha256@libssh.org \
-          diffie-hellman-group16-sha512 diffie-hellman-group18-sha512 diffie-hellman-group-exchange-sha256)"
-  ciphers="$(pick_supported "$(ssh -Q cipher)" chacha20-poly1305@openssh.com aes256-gcm@openssh.com \
-          aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr)"
-  macs="$(pick_supported "$(ssh -Q mac)" hmac-sha2-512-etm@openssh.com hmac-sha2-256-etm@openssh.com \
-          umac-128-etm@openssh.com)"
-  [[ -n "$kex" && -n "$ciphers" && -n "$macs" ]] || die "could not build SSH algorithm lists (ssh -Q failed)"
-
-  # An older version of this script wrote 10-hardening.conf; it would win
-  # over ours (alphabetical order, first value wins), so remove it.
-  if grep -qs 'managed by server-setup.sh' /etc/ssh/sshd_config.d/10-hardening.conf; then
-    rm -f /etc/ssh/sshd_config.d/10-hardening.conf
-  fi
-
-  if [[ -f "$SSHD_DROPIN" ]]; then backup="$TMP_DIR/sshd-dropin.bak"; cp -p "$SSHD_DROPIN" "$backup"; fi
-  # sshd config readable by root only (CIS): it shows how logins are guarded
-  chmod 600 /etc/ssh/sshd_config
-  write_file "$SSHD_DROPIN" 0600 <<EOF || true
-# managed by server-setup.sh — SSH baseline (CIS Debian L1, "SSH Server")
-Port ${SSH_PORT}
-PermitRootLogin ${root_login}
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-PermitEmptyPasswords no
-PubkeyAuthentication yes
-# only authorized_keys: the legacy authorized_keys2 is a classic hiding place
-AuthorizedKeysFile .ssh/authorized_keys
-HostbasedAuthentication no
-IgnoreRhosts yes
-PermitUserEnvironment no
-GSSAPIAuthentication no
-# no X11, agent or TCP forwarding (see the Match example below to allow
-# "ssh -L" tunnels, e.g. to reach the RPC on 127.0.0.1:26657, for one user)
-DisableForwarding yes
-MaxAuthTries 3
-MaxSessions 10
-MaxStartups 10:30:60
-LoginGraceTime 30
-ClientAliveInterval 300
-ClientAliveCountMax 3
-# VERBOSE logs the fingerprint of the key used for every login
-LogLevel VERBOSE
-Banner /etc/issue.net
-# only members of this group may log in (add backup accounts too)
-AllowGroups sshusers
-KexAlgorithms ${kex}
-Ciphers ${ciphers}
-MACs ${macs}
-
-# Allow local port forwarding for the admin only (uncomment, then reload):
-# Match User ${ADMIN_USER:-joe}
-#     DisableForwarding no
-#     AllowTcpForwarding local
-#     X11Forwarding no
-#     AllowAgentForwarding no
-#     AllowStreamLocalForwarding no
-EOF
-
-  if ! sshd -t 2>"$TMP_DIR/sshd-t.log"; then
-    cat "$TMP_DIR/sshd-t.log" >&2
-    if [[ -n "$backup" ]]; then cp -p "$backup" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
-    die "sshd rejected the new configuration; the previous state was restored"
-  fi
-  if has_systemd; then
-    if systemctl is-active --quiet ssh.socket; then
-      warn "ssh.socket is active: the listening port comes from the socket unit, not from Port"
-    fi
-    systemctl reload ssh
-  fi
-  sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|allowgroups|kexalgorithms) '
-  warn "SSH is now key-only. Test a NEW session before closing this one."
-}
-
-# pick_supported "SUPPORTED-LIST" PREFERRED... — keep the preferred algorithms
-# this OpenSSH supports, in our order, comma-separated
-pick_supported() {
-  local supported="$1" a; shift
-  local -a out=()
-  for a in "$@"; do grep -qxF -- "$a" <<<"$supported" && out+=("$a"); done
-  (IFS=,; echo "${out[*]}")
-}
-
-# key_accounts_outside_group — accounts with a non-empty authorized_keys that
-# are not members of sshusers (root is handled separately in apply_ssh)
-key_accounts_outside_group() {
-  local u
-  while IFS=: read -r u _; do
-    [[ "$u" == root ]] && continue
-    has_ssh_key "$u" || continue
-    in_group "$u" sshusers || echo "$u"
-  done < <(getent passwd)
-}
-
-# has_ssh_key USER — authorized_keys holds at least one public key line
-has_ssh_key() {
-  local home
-  home="$(getent passwd "$1" | cut -d: -f6)" || return 1
-  [[ -n "$home" ]] && grep -qsE '(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-nistp[0-9]+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+AAAA' \
-    "$home/.ssh/authorized_keys"
-}
-
-# in_group USER GROUP
-in_group() { id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -qx -- "$2"; }
-
-# admin_missing — prints what ADMIN_USER still lacks (nothing = ready):
-# a key to log in with, a password for sudo, groups sudo and sshusers
-admin_missing() {
-  local -a m=()
-  [[ -n "$ADMIN_USER" ]] || { echo "ADMIN_USER is not set"; return 0; }
-  id "$ADMIN_USER" >/dev/null 2>&1 || { echo "user $ADMIN_USER does not exist yet"; return 0; }
-  has_ssh_key "$ADMIN_USER" || m+=("an SSH key in its authorized_keys")
-  [[ "$(passwd -S "$ADMIN_USER" | awk '{print $2}')" == "P" ]] || m+=("a sudo password (passwd $ADMIN_USER)")
-  in_group "$ADMIN_USER" sudo || m+=("group sudo")
-  in_group "$ADMIN_USER" sshusers || m+=("group sshusers")
-  if ((${#m[@]})); then printf '%s needs: ' "$ADMIN_USER"; (IFS=';'; echo "${m[*]}" | sed 's/;/, /g'); fi
-  return 0
-}
-admin_ready() { [[ -z "$(admin_missing)" ]]; }
-
-
-# =============================================================================
-#  B6. [ACTIVE] Logging and audit trail
+#  B5. [ACTIVE] Logging and audit trail
 # =============================================================================
 #  * journald keeps logs on disk across reboots (persistent), capped at 2 GB.
 #    genesisd logs a lot: if 2 GB covers too few days, lower the node's
@@ -961,7 +874,7 @@ admin_ready() { [[ -z "$(admin_missing)" ]]; }
 #  * sudo logs every command to /var/log/sudo.log (B4), kept for a year.
 # -----------------------------------------------------------------------------
 apply_logging() {
-  log "B6. Logging"
+  log "B5. Logging"
   if write_file /etc/systemd/journald.conf.d/50-server-baseline.conf 0644 <<'EOF'; then
 # managed by server-setup.sh
 [Journal]
@@ -974,7 +887,8 @@ EOF
 
 # --- [OPTIONAL, CIS Level 2] auditd: a tamper-evident record of key events ----
 # Paste into a root shell. Watches identity files, sudo rules, SSH config,
-# time changes and the validator key (adjust the path to your node home).
+# time changes and the validator key (the loop finds it for you).
+# arch=b64 means the 64-bit system calls: right on amd64 and arm64 alike.
 # apt-get install -y auditd
 # tee /etc/audit/rules.d/50-server-baseline.rules >/dev/null <<'EOF'
 # -w /etc/passwd -p wa -k identity
@@ -985,25 +899,31 @@ EOF
 # -w /etc/ssh/sshd_config -p wa -k sshd
 # -w /etc/ssh/sshd_config.d/ -p wa -k sshd
 # -a always,exit -F arch=b64 -S adjtimex,settimeofday,clock_settime -k time-change
-# -w /home/joe/.genesis/config/priv_validator_key.json -p rwa -k validator-key
 # EOF
+# for k in /root/.*/config/priv_validator_key.json /home/*/.*/config/priv_validator_key.json; do
+#   [ -f "$k" ] && echo "-w $k -p rwa -k validator-key"
+# done >> /etc/audit/rules.d/50-server-baseline.rules
+# grep validator-key /etc/audit/rules.d/50-server-baseline.rules   # Check: one line per node key
 # augenrules --load && systemctl enable --now auditd
 # ausearch -k validator-key -i | tail          # who touched the key, and when
 
 # --- [OPTIONAL] AIDE: notice changed system files ------------------------------
 # AIDE stores checksums of system files and reports every change once a day.
-# Exclude the chain data, which changes every block (adjust the path):
+# The chain data changes every block, so leave it out (the loop finds it):
 # apt-get install -y aide aide-common
-# echo '!/home/joe/.genesis/data' > /etc/aide/aide.conf.d/99_genesis_data
+# for d in /root/.*/data /home/*/.*/data; do
+#   [ -f "${d%/data}/config/genesis.json" ] && echo "!$d"
+# done > /etc/aide/aide.conf.d/99_node_data
+# cat /etc/aide/aide.conf.d/99_node_data        # Check: one !/.../data line per node
 # aideinit                                      # first database: takes a while
 # cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db
 #   A daily systemd timer (dailyaidecheck) mails or logs the differences.
 
 
 # =============================================================================
-#  B7. [ACTIVE] Kernel and network hardening (sysctl)
+#  B6. [ACTIVE] Kernel and network hardening (sysctl)
 # =============================================================================
-#  One list drives both the config file and the audit check (K2).
+#  One list drives both the config file and the audit check (K1).
 #  Deliberate deviation: net.ipv6.conf.*.accept_ra stays on. CIS turns router
 #  advertisements off, but many VPS providers configure IPv6 through them;
 #  turning them off can silently cut IPv6. Check your provider first.
@@ -1039,8 +959,8 @@ SYSCTL_BASELINE=(
 )
 
 apply_kernel() {
-  log "B7. Kernel and network hardening"
-  { echo "# managed by server-setup.sh — see B7 in the script"
+  log "B6. Kernel and network hardening"
+  { echo "# managed by server-setup.sh — see B6 in the script"
     printf '%s\n' "${SYSCTL_BASELINE[@]}" | sed 's/=/ = /'
   } | write_file /etc/sysctl.d/60-server-baseline.conf 0644 || true
   # No core dumps from any user: they can contain keys and passwords.
@@ -1053,10 +973,94 @@ EOF
 
 
 # =============================================================================
+#  B7. [ACTIVE] Go toolchain, from go.dev
+# =============================================================================
+#  Why in the base setup: genesisd is built from source with Go. Installing Go
+#  here, before anything needs it, means every later step (building the node,
+#  the upgrade guide) can count on "go" being there, in a known version.
+#
+#  Why not Debian's "golang" package: the chain accepts only certain Go
+#  versions (v1.6.2.1: 1.23.12 to 1.25.x), and Debian 12 ships Go 1.19.
+#
+#  What happens:
+#   1. pick the download for this machine: linux-amd64 or linux-arm64 ($ARCH)
+#   2. download it and compare its SHA-256 with the checksum go.dev publishes
+#      for exactly that file (and with GO_SHA256_* from B0, if you pinned one)
+#   3. unpack into a fresh folder, then swap it into /usr/local/go in one move.
+#      Never unpack over an old /usr/local/go: that mixes two versions' files.
+#   4. /etc/profile.d/golang.sh puts Go on the PATH of every login shell, for
+#      every account (your admin, the node's user, root):
+#        /usr/local/go/bin   the go command
+#        $HOME/go/bin        what "go install" / "make install" build, e.g. genesisd
+#  Idempotent: if /usr/local/go already is GO_VERSION, nothing is downloaded.
+#
+#  Check (log in again first, so the PATH is loaded):
+#    go version            → go version go1.24.13 linux/amd64   (or linux/arm64)
+#
+#  Support: Go fixes security bugs only in its two newest major versions. Use
+#  the newest Go your chain release accepts, and move up when the chain does.
+# -----------------------------------------------------------------------------
+GO_ROOT=/usr/local/go
+
+apply_go() {
+  log "B7. Go $GO_VERSION for linux-$ARCH"
+  local have file want pin got
+  have="$(head -n1 "$GO_ROOT/VERSION" 2>/dev/null || true)"
+  if [[ "$have" == "go$GO_VERSION" ]]; then
+    echo "unchanged: $GO_ROOT is go$GO_VERSION"
+  else
+    file="go${GO_VERSION}.linux-${ARCH}.tar.gz"
+    # the checksum go.dev publishes for exactly this file
+    want="$(fetch "https://go.dev/dl/?mode=json&include=all" \
+            | jq -r --arg f "$file" 'first(.[].files[] | select(.filename == $f) | .sha256) // empty')" \
+      || die "could not read the list of checksums from go.dev (network down, or go.dev unreachable)"
+    [[ "$want" =~ ^[0-9a-f]{64}$ ]] \
+      || die "go.dev lists no $file. Is GO_VERSION=\"$GO_VERSION\" right? See https://go.dev/dl/"
+    case "$ARCH" in
+      amd64) pin="$GO_SHA256_AMD64" ;;
+      arm64) pin="$GO_SHA256_ARM64" ;;
+    esac
+    [[ -z "$pin" || "$pin" == "$want" ]] \
+      || die "GO_SHA256_${ARCH^^} in your settings differs from go.dev's checksum for $file. Find out why before you trust either."
+    fetch -o "$TMP_DIR/$file" "https://go.dev/dl/$file" || die "download of $file failed"
+    got="$(sha256sum "$TMP_DIR/$file" | cut -d' ' -f1)"
+    [[ "$got" == "$want" ]] \
+      || die "checksum mismatch for $file (got $got, go.dev says $want): damaged or tampered with. Nothing was installed."
+    echo "verified:  $file  sha256 $got"
+    [[ -n "$pin" ]] || echo "           to pin it, add to server-setup.conf:  GO_SHA256_${ARCH^^}=\"$got\""
+    rm -rf "$GO_ROOT.new" "$GO_ROOT.old"
+    install -d -m 0755 "$GO_ROOT.new"
+    tar -C "$GO_ROOT.new" -xzf "$TMP_DIR/$file" --no-same-owner
+    [[ "$(head -n1 "$GO_ROOT.new/go/VERSION" 2>/dev/null)" == "go$GO_VERSION" ]] \
+      || die "the archive did not contain go$GO_VERSION; $GO_ROOT was not touched"
+    if [[ -e "$GO_ROOT" ]]; then mv "$GO_ROOT" "$GO_ROOT.old"; fi
+    mv "$GO_ROOT.new/go" "$GO_ROOT"
+    rm -rf "$GO_ROOT.new" "$GO_ROOT.old"
+    echo "installed: $GO_ROOT (go$GO_VERSION; before: ${have:-no Go})"
+  fi
+
+  write_file /etc/profile.d/golang.sh 0644 <<'EOF' || true
+# managed by server-setup.sh — Go on the PATH of every login shell (B7)
+case ":$PATH:" in *:/usr/local/go/bin:*) ;; *) PATH="$PATH:/usr/local/go/bin" ;; esac
+case ":$PATH:" in *:"$HOME/go/bin":*) ;; *) PATH="$PATH:$HOME/go/bin" ;; esac
+export PATH
+EOF
+
+  # Check, the way a person will use it: a fresh login shell of the admin
+  if [[ -n "$ADMIN_USER" ]] && id "$ADMIN_USER" >/dev/null 2>&1; then
+    echo "check, as $ADMIN_USER in a new login shell: $(runuser -l "$ADMIN_USER" -c 'go version' 2>&1)"
+  else
+    echo "check, in a new login shell: $(bash -lc 'go version' 2>&1)"
+  fi
+}
+
+# =============================================================================
 #  B8. [OPTIONAL] Developer runtimes — all commented out
 # =============================================================================
 #  Rule for every download below: verify it (checksum or key fingerprint)
 #  before you run or trust it, and never pipe a script straight into a shell.
+#  Every snippet works on amd64 and arm64: each one picks the file for this
+#  machine itself. (Go is not here: the node needs it, so B7 installs it.)
 
 # -----------------------------------------------------------------------------
 #  B8.1  Python: conda (Miniforge3) OR a plain venv
@@ -1069,7 +1073,7 @@ EOF
 #  A pinned version, checked against the checksum published with it
 #  (the "latest" download link has no checksum file next to it):
 # MF_VER="26.9.4-2"     # newest on 1 Dec 2026: github.com/conda-forge/miniforge/releases
-# MF="Miniforge3-${MF_VER}-$(uname)-$(uname -m).sh"
+# MF="Miniforge3-${MF_VER}-$(uname)-$(uname -m).sh"   # Miniforge uses the kernel's names: x86_64, aarch64
 # BASE="https://github.com/conda-forge/miniforge/releases/download/${MF_VER}"
 # cd /tmp && curl --proto '=https' --tlsv1.2 -fsSLO "$BASE/$MF" && curl --proto '=https' --tlsv1.2 -fsSLO "$BASE/$MF.sha256"
 # sha256sum -c "$MF.sha256"                       # must print: ./Miniforge3-...sh: OK
@@ -1132,7 +1136,9 @@ EOF
 #  NEVER work around a signature error by switching verification off.
 # . /etc/os-release
 # CUDA_DISTRO="debian${VERSION_ID%%.*}"          # debian12 or debian13
-# ARCH_DIR="$( [ "$(uname -m)" = aarch64 ] && echo sbsa || echo x86_64 )"
+# case "$(uname -m)" in x86_64) ARCH_DIR=x86_64 ;; aarch64) ARCH_DIR=sbsa ;; *) ARCH_DIR=none ;; esac
+# echo "$CUDA_DISTRO/$ARCH_DIR"     # Check: debian12/x86_64, or .../sbsa on arm64 (none: no CUDA here)
+#   (a 404 below means NVIDIA has no build for this Debian and machine: use Option B)
 # apt-get install -y "linux-headers-$(uname -r)" build-essential
 # curl --proto '=https' --tlsv1.2 -fsSLo /tmp/cuda-keyring.deb \
 #   "https://developer.download.nvidia.com/compute/cuda/repos/${CUDA_DISTRO}/${ARCH_DIR}/cuda-keyring_1.1-1_all.deb"
@@ -1148,7 +1154,7 @@ EOF
 #
 #  Option B — Debian's packages (older but integrated, signed by Debian;
 #  needs the contrib, non-free and non-free-firmware components):
-# apt-get install -y linux-headers-amd64 nvidia-driver firmware-misc-nonfree nvidia-cuda-toolkit
+# apt-get install -y "linux-headers-$(dpkg --print-architecture)" nvidia-driver firmware-misc-nonfree nvidia-cuda-toolkit
 #
 #  GPUs inside containers: add nvidia-container-toolkit (NVIDIA repo) and run
 #  "nvidia-ctk runtime configure --runtime=docker" (rootless: add --config
@@ -1252,6 +1258,8 @@ EOF
 #  Create such a file EMPTY with the right mode first, then edit it:
 #      install -m 600 /dev/null /path/to/file && nano /path/to/file
 #  The audit checks nofail, nosuid/nodev and the credential file modes (M1-M4).
+#  The guide (section 12) has these steps with your values typed once, and
+#  writes each fstab line for you, with uid/gid of your admin account.
 # -----------------------------------------------------------------------------
 apply_mount_tools() {
   log "B9. storage mount tools"
@@ -1264,13 +1272,16 @@ apply_mount_tools() {
 #  Whoever runs the storage can read what you copy there. For configs and keys,
 #  encrypt on this server first. restic does that, with deduplication:
 # apt-get install -y restic
-# install -m 600 /dev/null /root/.restic-pass && nano /root/.restic-pass
-#   # one long random passphrase; keep a copy OFFLINE, without it backups are lost
+# [ -s /root/.restic-pass ] || { install -m 600 /dev/null /root/.restic-pass
+#   head -c 32 /dev/urandom | base64 > /root/.restic-pass; }   # made once, never replaced
+# cat /root/.restic-pass        # keep a copy OFFLINE: without it the backups cannot be read
 # export RESTIC_PASSWORD_FILE=/root/.restic-pass
-# export RESTIC_REPOSITORY="sftp:storagebox:/restic/genesis"   # "storagebox" = Host in /root/.ssh/config
-# restic init
-# restic backup /home/joe/.genesis/config
-# restic snapshots
+# export RESTIC_REPOSITORY="sftp:storagebox:/restic/$(hostname)"   # "storagebox": guide section 12.1
+# restic cat config >/dev/null 2>&1 || restic init
+# CFG=$(for d in /root/.*/config /home/*/.*/config; do [ -f "$d/genesis.json" ] && echo "$d"; done)
+# echo "$CFG"                   # Check: the node's config folder(s), found for you
+# restic backup $CFG
+# restic snapshots              # Check: a line with today's date and that folder
 #  Validator rule: never restore an old priv_validator_state.json onto a node
 #  that has signed since. It can make the validator double-sign (slashing).
 
@@ -1299,10 +1310,10 @@ apply_mount_tools() {
 #  /etc/davfs2/secrets (Debian ships it with mode 600). Add one line:
 #     <url-or-mountpoint>  <user>  <password>   — quote passwords with spaces
 # nano /etc/davfs2/secrets
-#     https://cloud.example.org/remote.php/dav/files/joe/ joe "app-password-here"
+#     https://cloud.example.org/remote.php/dav/files/jo/ jo "app-password-here"
 #
 #  /etc/fstab line:
-# https://cloud.example.org/remote.php/dav/files/joe/ /mnt/backup-dav davfs noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,uid=1000,gid=1000,file_mode=0600,dir_mode=0700 0 0
+# https://cloud.example.org/remote.php/dav/files/jo/ /mnt/backup-dav davfs noauto,x-systemd.automount,_netdev,nofail,nosuid,nodev,noexec,uid=1000,gid=1000,file_mode=0600,dir_mode=0700 0 0
 #  Tip: davfs2 caches in /var/cache/davfs2 and uploads on close/unmount —
 #  set "use_locks 0" in /etc/davfs2/davfs2.conf for Nextcloud if writes hang.
 
@@ -1359,7 +1370,426 @@ apply_mount_tools() {
 
 
 # =============================================================================
-#  B10. Audit — check every control and write the evidence report
+#  B10. [ACTIVE] Close root login and password login — the LAST step of a run
+# =============================================================================
+#  Runs with HARDEN_SSH="yes" (the default). It writes one file,
+#  /etc/ssh/sshd_config.d/10-server-baseline.conf: no root login, no
+#  passwords, only the group "sshusers", modern crypto.
+#
+#  Why last: an SSH change starts a confirm window (below). At the end of the
+#  run, the window starts when everything else is done and you are ready.
+#
+#  Guards against a lockout:
+#   * root login closes ("no") only when ADMIN_USER has a key, a sudo
+#     password and the groups sudo and sshusers. Otherwise root keeps key-only
+#     login ("prohibit-password") and the audit shows FAIL S2, naming what is
+#     missing.
+#   * no account with a key = no change at all.
+#   * the new file is checked with "sshd -t" first; a rejected file is taken
+#     out again, so it can never stop sshd at the next boot.
+#   * CONFIRM OR UNDO. After a change, a timer puts the previous SSH settings
+#     back after SSH_CONFIRM_MINUTES (15), unless you confirm from a NEW login:
+#         ssh -t genesis-val 'sudo bash /root/server-setup.sh --confirm'
+#     The new login proves your key works, sudo proves your password. The
+#     run's last lines print this command for you. The timer does not survive
+#     a reboot, so confirm before you reboot.
+#     Undo at once, by hand:   /usr/local/sbin/server-baseline-ssh-undo
+#
+#  Crypto: only modern key exchange, ciphers and MACs. The lists are built
+#  from what the installed OpenSSH supports (ssh -Q), so the same script works
+#  on Debian 12 (OpenSSH 9.2) and Debian 13 (OpenSSH 10.0, which adds the
+#  post-quantum hybrid mlkem768x25519-sha256).
+#
+#  The file is a drop-in in /etc/ssh/sshd_config.d/. Debian includes those
+#  files at the TOP of sshd_config, and for sshd the FIRST value wins, so our
+#  settings beat later ones (e.g. a cloud provider's 50-cloud-init.conf).
+#  Exceptions: Port and ListenAddress ADD UP. If sshd_config itself has an
+#  uncommented "Port 22", sshd listens on 22 and on SSH_PORT. "sshd -T | grep
+#  ^port" shows what is really in effect.
+#  Remove it for good: delete the file and run "systemctl reload ssh".
+# -----------------------------------------------------------------------------
+SSHD_DROPIN=/etc/ssh/sshd_config.d/10-server-baseline.conf
+SSH_PENDING=""                                  # set in preflight: $REPORT_DIR/ssh-pending
+UNDO_UNIT=server-baseline-ssh-undo              # the timer that undoes an unconfirmed change
+UNDO_SCRIPT=/usr/local/sbin/server-baseline-ssh-undo
+
+# --- B4 + B10 by hand: the minimum, without this script ------------------------
+#  Paste into a root shell, one block at a time.
+#
+#  0) Keys first (A1b). Which keys can log in today? Every account, every key:
+# for f in /root/.ssh/authorized_keys* /home/*/.ssh/authorized_keys*; do
+#   [ -s "$f" ] && { echo "== $f"; ssh-keygen -lf "$f"; }
+# done
+#    Anything you cannot name goes. Then check your reviewed list:
+# ssh-keygen -lf /root/admin_keys.pub      # one line per key you meant to allow
+#
+#  1) The admin account, with the reviewed keys. passwd comes LAST in the
+#     block: it reads from the terminal, and lines pasted after it would be
+#     swallowed or thrown away.
+# . /root/server-setup.conf; ADMIN="$ADMIN_USER"   # your admin name, from A5
+# echo "$ADMIN"                   # Check: your admin name
+# adduser --disabled-password --gecos '' "$ADMIN"
+# apt-get update && apt-get install -y sudo
+# groupadd -f sshusers && usermod -aG sudo,sshusers "$ADMIN"
+# install -d -m 700 -o "$ADMIN" -g "$ADMIN" /home/"$ADMIN"/.ssh
+# install -m 600 -o "$ADMIN" -g "$ADMIN" /root/admin_keys.pub /home/"$ADMIN"/.ssh/authorized_keys
+# passwd "$ADMIN"                 # for sudo only: SSH will not accept passwords
+#
+#  2) TEST from a NEW terminal on your workstation (alias from A4):
+#       ssh -t genesis-val 'sudo -v && echo sudo OK'     # Check: prints sudo OK
+#
+#  3) Only then: key-only SSH, no root login. Same file name as B10, so a
+#     later run of this script replaces it with the full baseline. The file is
+#     removed again if sshd rejects it (a rejected file left in place would
+#     stop sshd at the next restart).
+# ( umask 077; printf '%s\n' 'PermitRootLogin no' 'PasswordAuthentication no' \
+#     'KbdInteractiveAuthentication no' 'AuthorizedKeysFile .ssh/authorized_keys' \
+#     > /etc/ssh/sshd_config.d/10-server-baseline.conf )
+# if sshd -t; then systemctl reload ssh
+# else rm -f /etc/ssh/sshd_config.d/10-server-baseline.conf; echo "sshd rejected it; file removed"; fi
+
+apply_ssh() {
+  log "B10. Close root login and password login (last step)"
+  local root_login kex ciphers macs current="" backup
+
+  if admin_ready; then
+    root_login="no"
+  elif has_ssh_key root; then
+    root_login="prohibit-password"
+    warn "root keeps key-only SSH until the admin account is ready: $(admin_missing)"
+    usermod -aG sshusers root
+  else
+    warn "neither ADMIN_USER nor root has an SSH key — no SSH change, to avoid a lockout"
+    return 0
+  fi
+
+  # AllowGroups (below) locks out every account outside "sshusers". Name the
+  # accounts that have SSH keys but are not in the group, before it happens.
+  local u f
+  for u in $(key_accounts_outside_group); do
+    warn "account '$u' has SSH keys but is not in group sshusers; it cannot log in after this. If it should:  usermod -aG sshusers $u"
+  done
+  for f in /root/.ssh/authorized_keys2 /home/*/.ssh/authorized_keys2; do
+    if [[ -s "$f" ]]; then
+      warn "$f is no longer read after this. Move keys you still need into authorized_keys next to it."
+    fi
+  done
+
+  kex="$(pick_supported "$(ssh -Q kex)" mlkem768x25519-sha256 sntrup761x25519-sha512 \
+          sntrup761x25519-sha512@openssh.com curve25519-sha256 curve25519-sha256@libssh.org \
+          diffie-hellman-group16-sha512 diffie-hellman-group18-sha512 diffie-hellman-group-exchange-sha256)"
+  ciphers="$(pick_supported "$(ssh -Q cipher)" chacha20-poly1305@openssh.com aes256-gcm@openssh.com \
+          aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr)"
+  macs="$(pick_supported "$(ssh -Q mac)" hmac-sha2-512-etm@openssh.com hmac-sha2-256-etm@openssh.com \
+          umac-128-etm@openssh.com)"
+  [[ -n "$kex" && -n "$ciphers" && -n "$macs" ]] || die "could not build SSH algorithm lists (ssh -Q failed)"
+
+  # An older version of this script wrote 10-hardening.conf; it would win
+  # over ours (alphabetical order, first value wins), so remove it.
+  if grep -qs 'managed by server-setup.sh' /etc/ssh/sshd_config.d/10-hardening.conf; then
+    rm -f /etc/ssh/sshd_config.d/10-hardening.conf
+  fi
+
+  cat >"$TMP_DIR/dropin.new" <<EOF
+# managed by server-setup.sh — SSH baseline (CIS Debian L1, "SSH Server")
+Port ${SSH_PORT}
+PermitRootLogin ${root_login}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+# only authorized_keys: the legacy authorized_keys2 is a classic hiding place
+AuthorizedKeysFile .ssh/authorized_keys
+HostbasedAuthentication no
+IgnoreRhosts yes
+PermitUserEnvironment no
+GSSAPIAuthentication no
+# no X11, agent or TCP forwarding (see the Match example below to allow
+# "ssh -L" tunnels, e.g. to reach the RPC on 127.0.0.1:26657, for one user)
+DisableForwarding yes
+MaxAuthTries 3
+MaxSessions 10
+MaxStartups 10:30:60
+LoginGraceTime 30
+ClientAliveInterval 300
+ClientAliveCountMax 3
+# VERBOSE logs the fingerprint of the key used for every login
+LogLevel VERBOSE
+Banner /etc/issue.net
+# only members of this group may log in (add backup accounts too)
+AllowGroups sshusers
+KexAlgorithms ${kex}
+Ciphers ${ciphers}
+MACs ${macs}
+
+# Tunnels (ssh -L) for the admin only: copy the lines below, without "# ",
+# into their own file, /etc/ssh/sshd_config.d/20-tunnel-admin.conf (a later
+# run rewrites THIS file, never that one), then: sshd -t && systemctl reload ssh
+# Match User ${ADMIN_USER:-jo}
+#     DisableForwarding no
+#     AllowTcpForwarding local
+#     X11Forwarding no
+#     AllowAgentForwarding no
+#     AllowStreamLocalForwarding no
+EOF
+
+  # sshd config readable by root only (CIS): it shows how logins are guarded.
+  # That includes other drop-ins, e.g. a provider's 50-cloud-init.conf.
+  chmod 600 /etc/ssh/sshd_config
+  find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*.conf' -exec chmod 600 {} +
+  if [[ -f "$SSHD_DROPIN" ]] && cmp -s "$TMP_DIR/dropin.new" "$SSHD_DROPIN"; then
+    echo "unchanged: $SSHD_DROPIN"
+    chmod 600 "$SSHD_DROPIN"
+    # A change that was never confirmed, and lost its timer (a reboot): give
+    # it a new confirm window, so it is undone by itself if nobody can log in.
+    if [[ "$(pending_state)" == stale ]]; then
+      echo "the last SSH change was never confirmed: its undo timer starts again"
+      arm_ssh_undo "$(pending_get backup)" "$root_login" \
+        || die "could not start the undo timer. Confirm the SSH change, or undo it:  $UNDO_SCRIPT"
+    fi
+    return 0
+  fi
+
+  # What the undo goes back to: the last CONFIRMED state. If an earlier change
+  # still waits for confirmation, keep the starting point of that one.
+  if [[ -f "$SSH_PENDING" ]]; then
+    backup="$(pending_get backup)"
+  elif [[ -f "$SSHD_DROPIN" ]]; then
+    backup="$REPORT_DIR/sshd-dropin.before-$(date -u +%Y%m%dT%H%M%SZ).conf"
+    install -m 600 "$SSHD_DROPIN" "$backup"
+  else
+    backup=""                                    # undo = remove our file
+  fi
+  if [[ -f "$SSHD_DROPIN" ]]; then current="$TMP_DIR/dropin.current"; cp -p "$SSHD_DROPIN" "$current"; fi
+
+  install -m 600 "$TMP_DIR/dropin.new" "$SSHD_DROPIN"
+  echo "written:   $SSHD_DROPIN"
+  if ! sshd -t 2>"$TMP_DIR/sshd-t.log"; then
+    cat "$TMP_DIR/sshd-t.log" >&2
+    if [[ -n "$current" ]]; then cp -p "$current" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+    die "sshd rejected the new configuration; the previous file was put back"
+  fi
+
+  if ! arm_ssh_undo "$backup" "$root_login"; then
+    if [[ -n "$current" ]]; then cp -p "$current" "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
+    die "could not start the undo timer, so nothing was changed: the previous SSH settings are back in place"
+  fi
+  if has_systemd; then
+    if systemctl is-active --quiet ssh.socket; then
+      warn "ssh.socket is active: the listening port comes from the socket unit, not from Port"
+    fi
+    systemctl reload ssh
+  fi
+  sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|allowgroups) '
+}
+
+# arm_ssh_undo BACKUP ROOT_LOGIN — start the timer that puts BACKUP back
+# (empty: removes our drop-in) unless the change is confirmed in time, and
+# write down what is pending. Without systemd, or with SSH_CONFIRM_MINUTES=0,
+# there is no timer: then test a new login before you close this session.
+arm_ssh_undo() {
+  local backup="$1" root_login="$2" now
+  now="$(date +%s)"
+  write_file "$UNDO_SCRIPT" 0700 <<EOF || true
+#!/bin/sh
+# managed by server-setup.sh — put back the SSH settings from before a change
+# that was not confirmed (B10). The timer runs this; you may run it by hand.
+pending="$SSH_PENDING"
+[ -f "\$pending" ] || { echo "no SSH change is waiting for confirmation"; exit 0; }
+backup="\$(sed -n 's/^backup=//p' "\$pending")"
+if [ -n "\$backup" ] && [ -f "\$backup" ]; then
+  cp -p "\$backup" "$SSHD_DROPIN"
+else
+  rm -f "$SSHD_DROPIN"
+fi
+rm -f "\$pending"
+systemctl stop $UNDO_UNIT.timer 2>/dev/null
+systemctl reload ssh
+echo "\$(date -u -Iseconds) undone: the SSH change was not confirmed" >>"$REPORT_DIR/ssh-confirm.log"
+logger -t server-baseline -p auth.warning "SSH change not confirmed: previous SSH settings restored"
+echo "previous SSH settings restored"
+EOF
+  [[ -x "$UNDO_SCRIPT" ]] || return 1
+  if ! has_systemd || [[ "$SSH_CONFIRM_MINUTES" == 0 ]]; then
+    rm -f "$SSH_PENDING"
+    warn "no automatic undo (no systemd, or SSH_CONFIRM_MINUTES=0). Test a NEW login before you close this session."
+    return 0
+  fi
+  # Called inside "if !", where bash does not stop on errors: check each step.
+  install -m 600 /dev/null "$SSH_PENDING" || return 1
+  printf 'since=%s\nuntil=%s\nroot_login=%s\nbackup=%s\n' \
+    "$now" "$((now + SSH_CONFIRM_MINUTES * 60))" "$root_login" "$backup" >"$SSH_PENDING" || return 1
+  systemctl stop "$UNDO_UNIT.timer" >/dev/null 2>&1 || true
+  systemctl reset-failed "$UNDO_UNIT.service" >/dev/null 2>&1 || true
+  if ! systemd-run --quiet --unit="$UNDO_UNIT" --on-active="${SSH_CONFIRM_MINUTES}min" \
+         --timer-property=AccuracySec=1s --description="server-setup.sh: undo an unconfirmed SSH change" \
+         "$UNDO_SCRIPT"; then
+    rm -f "$SSH_PENDING"
+    return 1
+  fi
+  echo "armed:     the SSH change is undone at $(date -d "@$((now + SSH_CONFIRM_MINUTES * 60))" '+%H:%M %Z') unless you confirm it"
+}
+
+# pending_get KEY — one value from the pending-change file
+pending_get() { sed -n "s/^$1=//p" "$SSH_PENDING" 2>/dev/null; }
+
+# pending_state — none | waiting (undo timer running) | stale (a change was
+# never confirmed and its timer is gone, e.g. after a reboot)
+pending_state() {
+  [[ -n "$SSH_PENDING" && -f "$SSH_PENDING" ]] || { echo none; return 0; }
+  if has_systemd && systemctl is-active --quiet "$UNDO_UNIT.timer"; then echo waiting; else echo stale; fi
+}
+
+# ssh_change_status — one line for the audit report
+ssh_change_status() {
+  local since until
+  since="$(date -d "@$(pending_get since)" '+%F %H:%M %Z' 2>/dev/null)"
+  until="$(date -d "@$(pending_get until)" '+%H:%M %Z' 2>/dev/null)"
+  case "$(pending_state)" in
+    none)    echo "no change waiting for confirmation" ;;
+    waiting) echo "the change of $since waits for --confirm until $until; it is undone otherwise" ;;
+    stale)   echo "the change of $since was never confirmed and has no undo timer: confirm it, or run $UNDO_SCRIPT" ;;
+  esac
+}
+
+# ssh_login_start — start time (epoch seconds) of the SSH login this command
+# runs in: the nearest sshd / sshd-session process above us. Fails outside an
+# SSH login (console, tmux). Read from /proc, so it needs no extra tools.
+proc_stat_field() {   # PID N — field N of /proc/PID/stat (4 = parent, 22 = start time)
+  local s; s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+  s="${s##*) }"                                   # drop "pid (name) "; the name may hold spaces
+  awk -v n="$(( $2 - 2 ))" '{ print $n }' <<<"$s"
+}
+ssh_login_start() {
+  local pid=$$ name s ticks
+  while :; do
+    pid="$(proc_stat_field "$pid" 4)" || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)) || return 1
+    s="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+    name="${s#*(}"; name="${name%)*}"
+    if [[ "$name" == sshd || "$name" == sshd-session ]]; then
+      ticks="$(proc_stat_field "$pid" 22)" || return 1
+      echo $(( $(awk '$1=="btime"{print $2}' /proc/stat) + ticks / $(getconf CLK_TCK) ))
+      return 0
+    fi
+  done
+}
+
+# confirm_ssh — "--confirm": stop the undo timer, but only from a NEW SSH
+# login made after the change, and (when root login was closed) through
+# sudo as ADMIN_USER. That is the proof that the new settings let you in.
+confirm_ssh() {
+  log "B10. Confirm the SSH change"
+  if [[ ! -f "$SSH_PENDING" ]]; then
+    echo "nothing to confirm: no SSH change is waiting"
+    return 0
+  fi
+  local since root_login start who
+  since="$(pending_get since)"; root_login="$(pending_get root_login)"
+  start="$(ssh_login_start)" \
+    || die "run --confirm from a NEW SSH login, not from the console or tmux: that login is the proof"
+  ((start >= since)) \
+    || die "this SSH login is older than the change. Open a NEW terminal, log in again, and confirm from there."
+  who="${SUDO_USER:-root}"
+  if [[ "$root_login" == no && "$who" != "$ADMIN_USER" ]]; then
+    die "confirm as $ADMIN_USER through sudo:  ssh -t genesis-val 'sudo bash ${SCRIPT_PATH:-/root/server-setup.sh} --confirm'"
+  fi
+  systemctl stop "$UNDO_UNIT.timer" >/dev/null 2>&1 || true
+  rm -f "$SSH_PENDING"
+  echo "$(date -u -Iseconds) confirmed by $who in a new login (PermitRootLogin $root_login)" >>"$REPORT_DIR/ssh-confirm.log"
+  echo "confirmed by $who. The SSH settings stay; the undo timer is stopped."
+}
+
+# next_steps — the last thing an apply run prints
+next_steps() {
+  echo
+  local state until ip cmd alias script="${SCRIPT_PATH:-/root/server-setup.sh}"
+  state="$(pending_state)"
+  if [[ "$state" == none ]]; then
+    echo "Done. Next: open a NEW ssh session to check you can still log in."
+    return 0
+  fi
+  ip="$(awk '{print $3}' <<<"${SSH_CONNECTION:-}")"
+  [[ -n "$ip" ]] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  if [[ "$(pending_get root_login)" == no ]]; then
+    cmd="ssh -t -p $SSH_PORT $ADMIN_USER@$ip 'sudo bash $script --confirm'"
+    alias="ssh -t genesis-val 'sudo bash $script --confirm'"
+  else
+    cmd="ssh -t -p $SSH_PORT root@$ip 'bash $script --confirm'"
+    alias="ssh -t genesis-val-root 'bash $script --confirm'"
+  fi
+  if [[ "$state" == stale ]]; then
+    cat <<EOF
+==> AN SSH CHANGE WAS NEVER CONFIRMED, and its undo timer is gone (a reboot?)
+    Confirm it from a NEW terminal on your workstation:
+         $cmd
+    or put the old SSH settings back now, in this terminal:
+         $UNDO_SCRIPT
+EOF
+    return 0
+  fi
+  until="$(date -d "@$(pending_get until)" '+%H:%M %Z')"
+  cat <<EOF
+==> ONE MORE STEP, before $until: confirm the new SSH settings
+    1. Keep THIS terminal open.
+    2. In a NEW terminal on your workstation, run:
+         $cmd
+       or, with the short names from step A4 of the guide:
+         $alias
+    No confirmation by $until? The SSH settings go back to how they were,
+    so you can always get in again. Nothing else is undone.
+EOF
+}
+
+# pick_supported "SUPPORTED-LIST" PREFERRED... — keep the preferred algorithms
+# this OpenSSH supports, in our order, comma-separated
+pick_supported() {
+  local supported="$1" a; shift
+  local -a out=()
+  for a in "$@"; do grep -qxF -- "$a" <<<"$supported" && out+=("$a"); done
+  (IFS=,; echo "${out[*]}")
+}
+
+# key_accounts_outside_group — accounts with a non-empty authorized_keys that
+# are not members of sshusers (root is handled separately in apply_ssh)
+key_accounts_outside_group() {
+  local u
+  while IFS=: read -r u _; do
+    [[ "$u" == root ]] && continue
+    has_ssh_key "$u" || continue
+    in_group "$u" sshusers || echo "$u"
+  done < <(getent passwd)
+}
+
+# has_ssh_key USER — authorized_keys holds at least one public key line
+has_ssh_key() {
+  local home
+  home="$(getent passwd "$1" | cut -d: -f6)" || return 1
+  [[ -n "$home" ]] && grep -qsE '(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-nistp[0-9]+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+AAAA' \
+    "$home/.ssh/authorized_keys"
+}
+
+# in_group USER GROUP
+in_group() { local g; for g in $(id -nG "$1" 2>/dev/null); do [[ "$g" == "$2" ]] && return 0; done; return 1; }
+
+# admin_missing — prints what ADMIN_USER still lacks (nothing = ready):
+# a key to log in with, a password for sudo, groups sudo and sshusers
+admin_missing() {
+  local -a m=()
+  [[ -n "$ADMIN_USER" ]] || { echo "ADMIN_USER is not set"; return 0; }
+  id "$ADMIN_USER" >/dev/null 2>&1 || { echo "user $ADMIN_USER does not exist yet"; return 0; }
+  has_ssh_key "$ADMIN_USER" || m+=("an SSH key in its authorized_keys")
+  has_password "$ADMIN_USER" || m+=("a sudo password (passwd $ADMIN_USER)")
+  in_group "$ADMIN_USER" sudo || m+=("group sudo")
+  in_group "$ADMIN_USER" sshusers || m+=("group sshusers")
+  if ((${#m[@]})); then printf '%s needs: ' "$ADMIN_USER"; (IFS=';'; echo "${m[*]}" | sed 's/;/, /g'); fi
+  return 0
+}
+admin_ready() { [[ -z "$(admin_missing)" ]]; }
+
+
+# =============================================================================
+#  B11. Audit — check every control and write the evidence report
 # =============================================================================
 #  Status words:
 #    PASS  control in place          WARN  recommended, not in place
@@ -1468,8 +1898,20 @@ c_listeners() {
 
 # --- SSH ------------------------------------------------------------------------
 c_sshd_t()     { [[ -n "$SSHD_T" ]] || { echo "sshd -T failed: cannot read the effective SSH configuration"; return 3; }; }
-c_ssh_pw()     { local v; v="$(sshd_get passwordauthentication)"; [[ "$v" == no ]] || { echo "PasswordAuthentication ${v:-?} (phase 2: HARDEN_SSH=yes)"; return 1; }; }
-c_ssh_root()   { local v; v="$(sshd_get permitrootlogin)"; [[ "$v" == no ]] || { echo "PermitRootLogin ${v:-?} (needs ADMIN_USER ready + HARDEN_SSH=yes)"; return 1; }; }
+c_ssh_pw()     { local v; v="$(sshd_get passwordauthentication)"; [[ "$v" == no ]] || { echo "PasswordAuthentication ${v:-?}: B10 turns it off (HARDEN_SSH=\"yes\")"; return 1; }; }
+c_ssh_root() {
+  local v m; v="$(sshd_get permitrootlogin)"
+  [[ "$v" == no ]] && return 0
+  case "$v" in
+    without-password|prohibit-password) echo "PermitRootLogin $v: root can still log in with a key (not with a password)" ;;
+    *) echo "PermitRootLogin ${v:-?}" ;;
+  esac
+  m="$(admin_missing)"
+  if [[ "$HARDEN_SSH" != yes ]]; then echo "B10 is switched off (HARDEN_SSH=\"no\")"
+  elif [[ -n "$m" ]]; then echo "B10 closes it once the admin account is ready. $m"
+  else echo "the admin account is ready now: run the script again, and B10 closes root login"; fi
+  return 1
+}
 c_ssh_kbd()    { local v; v="$(sshd_get kbdinteractiveauthentication)"; [[ "$v" == no ]] || { echo "KbdInteractiveAuthentication ${v:-?}"; return 1; }; }
 c_ssh_empty()  { local v; v="$(sshd_get permitemptypasswords)"; [[ "$v" == no ]] || { echo "PermitEmptyPasswords ${v:-?}"; return 1; }; }
 c_ssh_tries()  { local v; v="$(sshd_get maxauthtries)"; [[ "$v" =~ ^[0-9]+$ ]] && ((v <= 4)) || { echo "MaxAuthTries ${v:-?}"; return 1; }; }
@@ -1553,8 +1995,8 @@ c_core() {
     || { echo "core dumps are not restricted"; return 1; }
 }
 c_journal() { [[ -d /var/log/journal ]] || { echo "journal is not persistent: /var/log/journal is missing"; return 1; }; }
-c_auditd()  { has_systemd && systemctl is-active --quiet auditd 2>/dev/null || { echo "auditd not running (CIS Level 2, optional: see B6)"; return 1; }; }
-c_aide()    { command -v aide >/dev/null || { echo "no file integrity checker (AIDE, optional: see B6)"; return 1; }; }
+c_auditd()  { has_systemd && systemctl is-active --quiet auditd 2>/dev/null || { echo "auditd not running (CIS Level 2, optional: see B5)"; return 1; }; }
+c_aide()    { command -v aide >/dev/null || { echo "no file integrity checker (AIDE, optional: see B5)"; return 1; }; }
 
 # --- nginx ----------------------------------------------------------------------
 primary_fprs() { gpg --homedir "$1" --batch --with-colons --show-keys "$2" 2>/dev/null | awk -F: '$1=="pub"{p=1; next} $1=="fpr" && p {print $10; p=0}'; }
@@ -1589,6 +2031,17 @@ c_nginx_default() {
   command -v nginx >/dev/null || return 2
   grep -q 'ssl_reject_handshake on' <<<"$NGINX_T" && grep -qE 'return[[:space:]]+444' <<<"$NGINX_T" \
     || { echo "no catch-all default server: unknown host names reach a real site"; return 1; }
+}
+
+# --- Go toolchain ---------------------------------------------------------------
+c_go() {
+  [[ "$INSTALL_GO" == yes ]] || return 2
+  local have; have="$(head -n1 "$GO_ROOT/VERSION" 2>/dev/null)"
+  [[ -n "$have" ]] || { echo "no Go in $GO_ROOT (B7)"; return 1; }
+  [[ "$have" == "go$GO_VERSION" ]] || { echo "$GO_ROOT is $have, but GO_VERSION is $GO_VERSION: run the script again"; return 1; }
+  [[ "$(stat -c %U "$GO_ROOT")" == root && -z "$(find "$GO_ROOT" -maxdepth 0 -perm /022)" ]] \
+    || { echo "$GO_ROOT must belong to root and be writable only by root: it builds your node"; return 1; }
+  [[ -f /etc/profile.d/golang.sh ]] || { echo "/etc/profile.d/golang.sh is missing: go is not on the PATH of logins"; return 1; }
 }
 
 # --- Storage --------------------------------------------------------------------
@@ -1644,17 +2097,19 @@ run_audit() {
   UFW_V="$(ufw status verbose 2>/dev/null)"
   NGINX_T="$(nginx -T 2>/dev/null)"
 
-  log "B10. Audit"
+  log "B11. Audit"
   report_line "server-setup.sh baseline audit"
   report_line "host:    $(hostname)"
   report_line "date:    $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  report_line "os:      ${PRETTY_NAME:-unknown}, kernel $(uname -r)"
+  report_line "os:      ${PRETTY_NAME:-unknown}, kernel $(uname -r), $(uname -m) ($ARCH)"
   if [[ -f "$SCRIPT_PATH" ]]; then
     report_line "script:  $(sha256sum "$SCRIPT_PATH" | cut -d' ' -f1)  $SCRIPT_PATH"
   else
     report_line "script:  unknown (read from stdin; run it from a file to record its checksum)"
   fi
-  report_line "mode:    $MODE    settings: ADMIN_USER=${ADMIN_USER:-<none>} ADMIN_KEYS_FILE=${ADMIN_KEYS_FILE:-<none>} HARDEN_SSH=$HARDEN_SSH SSH_PORT=$SSH_PORT"
+  report_line "conf:    ${SETTINGS_FILE:-none: defaults (no server-setup.conf next to the script)}"
+  report_line "mode:    $MODE    ADMIN_USER=${ADMIN_USER:-<none>} ADMIN_KEYS_FILE=${ADMIN_KEYS_FILE:-<none>} HARDEN_SSH=$HARDEN_SSH SSH_PORT=$SSH_PORT GO_VERSION=$GO_VERSION"
+  report_line "ssh:     $(ssh_change_status)"
   report_line ""
 
   report_line "[System]"
@@ -1711,6 +2166,8 @@ run_audit() {
   check N3 WARN "nginx comes from nginx.org"                    c_nginx_origin
   check N4 WARN "server_tokens off"                             c_nginx_tokens
   check N5 WARN "catch-all default server"                      c_nginx_default
+  report_line "[Go toolchain]"
+  check G1 WARN "Go as configured: version, root-owned, on PATH"  c_go
   report_line "[Storage]"
   check M1 FAIL "network mounts have nofail"                    c_fstab_nofail
   check M2 WARN "network mounts have nosuid,nodev"              c_fstab_opts
@@ -1741,12 +2198,14 @@ CODENAME=""
 usage() {
   cat <<'EOF'
 Usage:
-  sudo bash server-setup.sh            apply the baseline, then audit it
-  sudo bash server-setup.sh --audit    change nothing: only check and report
-  bash server-setup.sh --help          this text
+  sudo bash server-setup.sh             apply the baseline, then audit it
+  sudo bash server-setup.sh --confirm   keep the new SSH settings (run it from a NEW login, B10)
+  sudo bash server-setup.sh --audit     change nothing: only check and report
+  bash server-setup.sh --help           this text
 
-Settings live at the top of the script (section B0). Reports and logs go to
-/var/log/server-baseline/. Exit code of --audit: 0 = no FAIL, 1 = FAIL found.
+Your settings: server-setup.conf next to this script, one NAME="value" per
+line (see B0). Reports and logs go to /var/log/server-baseline/.
+Exit code of --audit and --confirm: 0 = no FAIL, 1 = FAIL found.
 EOF
 }
 
@@ -1757,52 +2216,73 @@ preflight() {
   . /etc/os-release
   [[ "${ID:-}" == "debian" ]] || warn "this script targets Debian; detected ID=${ID:-unknown}."
   CODENAME="${VERSION_CODENAME:-}"
+  detect_arch
   case "$CODENAME" in
-    bookworm|trixie) log "Detected Debian ${VERSION_ID:-?} ($CODENAME), mode: $MODE" ;;
+    bookworm|trixie) log "Detected Debian ${VERSION_ID:-?} ($CODENAME) on $ARCH, mode: $MODE" ;;
     *) warn "untested codename '$CODENAME' (tested: bookworm, trixie)" ;;
   esac
+  echo "settings:  ${SETTINGS_FILE:-defaults (no server-setup.conf next to this script)}"
+
+  # Catch typos early: "yse" must not quietly mean "no".
+  local s
+  for s in SSH_RATE_LIMIT HARDEN_SSH NGINX_SITES_LAYOUT NGINX_HARDEN ENABLE_UFW \
+           AUTO_SECURITY_UPDATES KERNEL_HARDENING INSTALL_GO INSTALL_MOUNT_TOOLS; do
+    [[ "${!s}" == yes || "${!s}" == no ]] || die "$s must be \"yes\" or \"no\" (it is \"${!s}\")"
+  done
   [[ "$NGINX_CHANNEL" == "stable" || "$NGINX_CHANNEL" == "mainline" ]] || die "NGINX_CHANNEL must be 'stable' or 'mainline'"
   [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && ((SSH_PORT >= 1 && SSH_PORT <= 65535)) || die "SSH_PORT must be a number from 1 to 65535"
+  [[ "$SSH_CONFIRM_MINUTES" =~ ^[0-9]+$ ]] && ((SSH_CONFIRM_MINUTES <= 120)) \
+    || die "SSH_CONFIRM_MINUTES must be a number from 0 to 120"
+  [[ "$KEY_WARN_DAYS" =~ ^[0-9]+$ ]] || die "KEY_WARN_DAYS must be a number of days"
+  [[ "$REPORT_DIR" == /?* ]] || die "REPORT_DIR must be an absolute path"
   [[ -z "$ADMIN_USER" || "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "ADMIN_USER is not a valid user name"
   [[ "$ADMIN_USER" != "root" ]] || die "ADMIN_USER must be a personal account, not root"
   [[ -z "$ADMIN_KEYS_FILE" || -n "$ADMIN_USER" ]] || die "ADMIN_KEYS_FILE is set, but ADMIN_USER is empty: whose keys are they?"
+  [[ "$GO_VERSION" =~ ^1\.[0-9]+(\.[0-9]+)?$ ]] || die "GO_VERSION must look like 1.24.13 (versions: https://go.dev/dl/)"
+  [[ -z "$GO_SHA256_AMD64" || "$GO_SHA256_AMD64" =~ ^[0-9a-f]{64}$ ]] || die "GO_SHA256_AMD64 must be 64 hex characters, or empty"
+  [[ -z "$GO_SHA256_ARM64" || "$GO_SHA256_ARM64" =~ ^[0-9a-f]{64}$ ]] || die "GO_SHA256_ARM64 must be 64 hex characters, or empty"
+  SSH_PENDING="$REPORT_DIR/ssh-pending"
 }
 
 main() {
   case "${1:-}" in
     "")         MODE="apply" ;;
     --audit)    MODE="audit" ;;
+    --confirm)  MODE="confirm" ;;
     -h|--help)  usage; exit 0 ;;
-    *)          die "unknown option '$1' (use --audit or --help)" ;;
+    *)          die "unknown option '$1' (use --confirm, --audit or --help)" ;;
   esac
+  if [[ -n "$SCRIPT_PATH" ]]; then load_settings "$(dirname "$SCRIPT_PATH")/server-setup.conf"; fi
   preflight "${1:-}"
   init_tmp
+  install -d -m 0700 "$REPORT_DIR"
 
   if [[ "$MODE" == "apply" ]]; then
-    install -d -m 0700 "$REPORT_DIR"
     # keep a full log of this run next to the audit reports (root-only file)
     APPLY_LOG="$REPORT_DIR/apply-$(date -u +%Y%m%dT%H%M%SZ).log"
     install -m 0600 /dev/null "$APPLY_LOG"
     exec > >(tee -a "$APPLY_LOG") 2>&1
     TEE_PID=$!
-    apply_updates
-    apply_nginx
-    apply_firewall
-    apply_accounts
-    if [[ "$HARDEN_SSH" == "yes" ]]; then
+    apply_updates                                                        # B1
+    apply_nginx                                                          # B2
+    apply_firewall                                                       # B3
+    apply_accounts                                                       # B4
+    apply_logging                                                        # B5
+    if [[ "$KERNEL_HARDENING" == "yes" ]]; then apply_kernel; fi           # B6
+    if [[ "$INSTALL_GO" == "yes" ]]; then apply_go; fi                     # B7
+    if [[ "$INSTALL_MOUNT_TOOLS" == "yes" ]]; then apply_mount_tools; fi   # B9
+    if [[ "$HARDEN_SSH" == "yes" ]]; then                                  # B10: always last
       apply_ssh
     else
-      log "B5. SSH hardening skipped (phase 1). Next: passwd ${ADMIN_USER:-<ADMIN_USER>}, test login + sudo, then HARDEN_SSH=\"yes\""
+      log "B10. SSH lock-down skipped (HARDEN_SSH=\"no\"): root and password login stay as they are"
     fi
-    apply_logging
-    if [[ "$KERNEL_HARDENING" == "yes" ]]; then apply_kernel; fi
-    if [[ "$INSTALL_MOUNT_TOOLS" == "yes" ]]; then apply_mount_tools; fi
+  elif [[ "$MODE" == "confirm" ]]; then
+    confirm_ssh                                                          # B10
   fi
 
-  run_audit
+  run_audit                                                              # B11
   if [[ "$MODE" == "apply" ]]; then
-    echo
-    echo "Next: open a NEW ssh session to confirm you can still log in."
+    next_steps
     exit 0
   fi
   ((N_FAIL == 0))
@@ -1810,11 +2290,11 @@ main() {
 
 
 # =============================================================================
-#  EPILOGUE — a note on Ansible (the HTML guide, section 13, has more)
+#  EPILOGUE — a note on Ansible (the HTML guide, section 15, has more)
 #
 #  * This script is already "half Ansible": idempotent, declarative-ish steps.
 #    Ansible is the natural next step once there are 3+ servers: apt, ufw,
-#    template, mount and authorized_key modules map 1:1 onto B1–B9, and an
+#    template, mount and authorized_key modules map 1:1 onto B1–B10, and an
 #    inventory groups validator / sentry / rpc / backup hosts.
 #  * The audit runs on every host in one command and gives you a report each:
 #      ansible all -b -m ansible.builtin.script -a "server-setup.sh --audit"
