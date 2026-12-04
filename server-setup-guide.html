@@ -665,7 +665,7 @@
         </div>
         <div class="flow-step">
           <div class="flow-icon">📦</div>
-          <div><strong>B1 · Updates, time sync, automatic security updates <span class="step-tag now">active</span></strong><span>full-upgrade, base tools, chrony, unattended-upgrades. <a href="#base">Section 2</a></span></div>
+          <div><strong>B1 · Updates, time sync, automatic security updates <span class="step-tag now">active</span></strong><span>full-upgrade, base tools, Debian's own time sync, unattended-upgrades. <a href="#base">Section 2</a></span></div>
         </div>
         <div class="flow-step">
           <div class="flow-icon">🌐</div>
@@ -746,11 +746,17 @@ REPORT_DIR="/var/log/server-baseline"   # audit reports and apply logs
 
 # Signing keys we trust for the nginx.org repository, as full 40-hex
 # fingerprints. Source: https://nginx.org/en/linux_packages.html, Debian
-# section (checked 1 Dec 2026). Only these keys are written to apt's keyring;
-# any other key in the downloaded file is ignored.
-NGINX_KEY_FPRS=("573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62")
-# The key above expires on 2027-05-24; nginx.org extends it before then.
-# Warn this many days ahead, then re-run the script to fetch the new one.
+# section (checked 4 Dec 2026), which lists all three. Only these keys are
+# written to apt's keyring; any other key in the downloaded file is ignored.
+# The repository is signed with the 2024 key 8540...B49F6B46 (short ID
+# 2FD21310B49F6B46): without it, apt-get update fails with NO_PUBKEY.
+NGINX_KEY_FPRS=(
+  "8540A6F18833A80E9C1653A42FD21310B49F6B46"   # signing-key-2@nginx.com, 2024, no expiry
+  "573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"   # signing-key@nginx.com, 2011, expires 2027-05-24
+  "9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3"   # signing-key-3@nginx.com, 2024, no expiry
+)
+# An expired key on the list is skipped. The audit (N2) warns this many days
+# before the LAST valid key on the list expires.
 KEY_WARN_DAYS=90</code></pre>
       </div>
       <div class="callout info">
@@ -764,7 +770,7 @@ KEY_WARN_DAYS=90</code></pre>
 
       <div class="callout ok">
         <strong>What changed on 4 December 2026</strong>
-        <p>One run instead of two phases: the run asks once for your admin's sudo password and, as its last step, closes root and password login, with a 15-minute confirm-or-undo safety net (section 13). Go is installed as step 7, checked against go.dev's published checksum, on amd64 and arm64 (section 7). Settings moved to <code>server-setup.conf</code>. Every architecture-specific download picks amd64 or arm64, and any other machine stops at the start with a clear message. This guide now follows the run order, and every step ends with a check line, like the one below.</p>
+        <p>One run instead of two phases: the run asks once for your admin's sudo password and, as its last step, closes root and password login, with a 15-minute confirm-or-undo safety net (section 13). Go is installed as step 7, checked against go.dev's published checksum, on amd64 and arm64 (section 7). Settings moved to <code>server-setup.conf</code>. Every architecture-specific download picks amd64 or arm64, and any other machine stops at the start with a clear message. This guide now follows the run order, and every step ends with a check line, like the one below. Later that day, after a first real run: the allow-list holds all three nginx.org signing keys (the repository is now signed with a 2024 key), and chrony gave way to Debian's own systemd-timesyncd.</p>
       </div>
       <div class="check"><span>a green line like this one tells you what to look at after a step, and what you should see.</span></div>
 
@@ -921,13 +927,13 @@ ssh genesis-val-root 'sha256sum /root/server-setup.sh'</code></pre>
         <pre><code>apt-get update
 apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
 apt-get install -y htop curl git nano jq ca-certificates gnupg sudo
-apt-get install -y chrony &amp;&amp; systemctl enable --now chrony
+apt-get install -y systemd-timesyncd &amp;&amp; timedatectl set-ntp true   # chrony from an earlier version is purged first
 apt-get install -y unattended-upgrades apt-listchanges</code></pre>
       </div>
-      <div class="check"><span>after the run, <code>chronyc tracking | grep Leap</code> → <code>Leap status     : Normal</code>: the clock is synchronised (audit A6).</span></div>
+      <div class="check"><span>after the run, <code>timedatectl show -p NTPSynchronized</code> → <code>NTPSynchronized=yes</code> (audit A6). Still <code>no</code> after a few minutes? <code>timedatectl timesync-status</code> shows which server it tries; some providers block outgoing NTP (UDP 123) or offer their own server.</span></div>
       <div class="grid-2">
         <div class="mini-card"><strong>full-upgrade, not upgrade</strong>A Debian kernel security fix often arrives as a <em>new</em> package (<code>linux-image-6.x.y-NN-amd64</code>, or <code>-arm64</code>). <code>apt-get upgrade</code> never installs new packages, so it would keep that fix back forever. <code>--force-confold</code> keeps your edited config files instead of stopping to ask.</div>
-        <div class="mini-card"><strong>chrony</strong>Consensus nodes and log evidence both need an accurate clock. chrony replaces systemd-timesyncd. The audit (A6) checks that the clock is synchronised.</div>
+        <div class="mini-card"><strong>systemd-timesyncd</strong>Consensus nodes and log evidence both need an accurate clock. Debian's own small NTP client keeps it; the first version of v3 installed chrony instead, which did not work on a real server, so a run now removes chrony again. The audit (A6) checks that the clock is synchronised.</div>
       </div>
       <div class="table-wrap">
         <table class="facts">
@@ -985,12 +991,18 @@ Unattended-Upgrade::SyslogEnable "true";
         <div class="code-title"><span>Verify the key</span><button class="copy-btn">Copy</button></div>
         <pre><code>gpg --dry-run --quiet --no-keyring --import --import-options import-show /usr/share/keyrings/nginx-archive-keyring.gpg</code></pre>
       </div>
-      <p>The output must contain the full fingerprint <span class="inline-code">573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62</span>:</p>
+      <p>The output must contain these three full fingerprints, as listed on nginx.org (checked 4 December 2026). The repository is signed with the first one, so a keyring without it makes <code>apt-get update</code> fail with <code>NO_PUBKEY 2FD21310B49F6B46</code>:</p>
       <div class="code-block">
         <div class="code-title"><span>Expected output (other keys may also appear)</span></div>
-        <pre><code>pub   rsa2048 2011-08-19 [SC] [expires: 2027-05-24]
+        <pre><code>pub   rsa4096 2024-05-29 [SC]
+      8540A6F18833A80E9C1653A42FD21310B49F6B46
+uid                      nginx signing key &lt;signing-key-2@nginx.com&gt;
+pub   rsa2048 2011-08-19 [SC] [expires: 2027-05-24]
       573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62
-uid                      nginx signing key &lt;signing-key@nginx.com&gt;</code></pre>
+uid                      nginx signing key &lt;signing-key@nginx.com&gt;
+pub   rsa4096 2024-05-29 [SC]
+      9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3
+uid                      nginx signing key &lt;signing-key-3@nginx.com&gt;</code></pre>
       </div>
       <div class="grid-2">
         <div class="code-block">
@@ -1027,7 +1039,7 @@ sudo apt install nginx</code></pre>
 
       <h3>3.3 · How the script checks the key</h3>
       <p>
-        The first version of the script searched gpg's output for the fingerprint as text. A key's name (its "uid") is free text, so a forged key can carry the right fingerprint in its name. In a test, the old check accepted such a forged key. The script now reads gpg's machine-readable output, takes the <em>primary key fingerprint field</em>, compares it with an allow-list, and exports only the allowed key into apt's keyring. Any other key in the download is ignored, and an expired key stops the script.
+        The first version of the script searched gpg's output for the fingerprint as text. A key's name (its "uid") is free text, so a forged key can carry the right fingerprint in its name. In a test, the old check accepted such a forged key. The script now reads gpg's machine-readable output, takes the <em>primary key fingerprint field</em>, compares it with an allow-list, and exports only the allowed keys into apt's keyring. Any other key in the download is ignored, an expired key is left out, and the run stops if no allowed key is left.
       </p>
       <div class="code-block">
         <div class="code-title"><span>server-setup.sh · verify_signing_keys (the core)</span><button class="copy-btn">Copy</button></div>
@@ -1041,9 +1053,9 @@ gpg --homedir "$home" --batch --export "${keep[@]}" &gt; nginx-keyring.gpg</code
         <div class="code-title"><span>The same check by hand, for any downloaded key</span><button class="copy-btn">Copy</button></div>
         <pre><code>gpg --show-keys --with-colons nginx_signing.key \
   | awk -F: '$1=="pub"{p=1} $1=="fpr"&amp;&amp;p{print $10; p=0}'
-# must print 573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62, and no key you did not expect</code></pre>
+# must print the three fingerprints above, and no key you did not expect</code></pre>
       </div>
-      <p>The key expires on 24 May 2027. nginx.org extends its key before it runs out; the audit warns 90 days ahead (check N2), and re-running the script then fetches the extended key.</p>
+      <p>The 2011 key expires on 24 May 2027; the two 2024 keys have no expiry date. The audit warns 90 days before the <em>last</em> trusted key runs out (check N2). If nginx.org ever signs with a key the script does not know, the run stops at B2 with a message that names the missing key, instead of quietly skipping nginx.</p>
 
       <h3>3.4 · A pin that covers nginx, not everything</h3>
       <p>The published pin gives priority 900 to <em>every</em> package from nginx.org. apt would then prefer nginx.org's copy of any package that repository offered, even one unrelated to nginx, such as <code>openssl</code>. In a local test repository, the published pin let a test library from the "nginx" repository replace Debian's; the scoped pin below kept Debian's copy and still took nginx from nginx.org.</p>
@@ -1989,8 +2001,8 @@ Result: 47 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
       <div class="check"><span><code>cat /etc/cron.d/server-baseline-audit</code> → that one line. The report is written either way; the <code>logger</code> part leaves a warning in the journal when a check fails, where monitoring can pick it up: <code>journalctl -t server-baseline</code>.</span></div>
 
       <h3>14.4 · How it was tested</h3>
-      <p>The script passes <code>shellcheck</code>. The signing-key check refused a forged key that the first version accepted, kept only the allowed key from a mixed file, refused an expired key and warned about one close to expiry. The scoped pin was tested against a local test repository, and the nginx changes on nginx 1.30.8 from nginx.org together with the rpc-nginx site. The SSH settings were tested on OpenSSH 9.2 (Debian 12) and 10.0 (Debian 13): <code>sshd -t</code> accepts the drop-in and every SSH audit check passes afterwards. The key list: a reviewed list is installed once and left alone on the next run, a changed list replaces the old one and keeps it as evidence, a private key or a broken line is refused.</p>
-      <p>A run of the previous version on a real VPS completed every step; its one FAIL was S2, root's key login still open, because nothing had asked for the admin's sudo password. That led to this version. Its new parts were tested in a Debian 13 container with systemd, a real sshd and sudo, and again on Debian 12, with apt and downloads stubbed:</p>
+      <p>The script passes <code>shellcheck</code>. The signing-key check refused a forged key that the first version accepted, kept only the allowed keys from a mixed file, left out an expired key and warned before the last one expires. The scoped pin was tested against a local test repository, and the nginx changes on nginx 1.30.8 from nginx.org together with the rpc-nginx site. The SSH settings were tested on OpenSSH 9.2 (Debian 12) and 10.0 (Debian 13): <code>sshd -t</code> accepts the drop-in and every SSH audit check passes afterwards. The key list: a reviewed list is installed once and left alone on the next run, a changed list replaces the old one and keeps it as evidence, a private key or a broken line is refused.</p>
+      <p>A run of the previous version on a real VPS completed every step; its one FAIL was S2, root's key login still open, because nothing had asked for the admin's sudo password. That led to this version. Its first real run then stopped at B2: nginx.org now signs its repository with a 2024 key that the allow-list lacked, so it trusts all three keys nginx.org lists, tested with generated keys (one expired, one not allowed). The new parts were tested in a Debian 13 container with systemd, a real sshd and sudo, and again on Debian 12, with apt and downloads stubbed:</p>
       <ul class="rules">
         <li><strong>One run, then confirm:</strong> started from a workstation account with the A4 short names and A5's commands, the run asked for the sudo password on the terminal, closed root login and printed the confirm command; <code>--confirm</code> from a new login as the admin kept the change. Confirming from the old session, as root, or with no change waiting was refused or reported. Without a confirmation the timer put the old settings back on time; after a simulated reboot the next run gave the change a new window, and that ran out too. A run without a terminal kept root key-only and named what was missing.</li>
         <li><strong>Go:</strong> checksum against a go.dev-style list, a wrong pin, a damaged download, a version go.dev does not list and an unreachable go.dev each stopped before <code>/usr/local/go</code> changed; a version change swapped it whole, and the PATH worked for root, the admin and a new account. On a simulated arm64 machine the arm64 file was chosen; a 32-bit ARM board, and a 64-bit kernel with 32-bit Debian, were refused at the start.</li>
@@ -2062,7 +2074,7 @@ Result: 47 PASS, 4 WARN, 0 FAIL, 2 SKIP, 2 INFO</code></pre>
 
     <div class="footer">
       Built for GenesisL1 operators: secure the access, install deliberately, open only what you can name, and keep the proof.
-      <br />Companion script: <a href="server-setup.sh"><code>server-setup.sh</code></a> in this folder; your settings go in <code>server-setup.conf</code> next to it (A5). nginx steps follow nginx.org's Debian instructions; key fingerprint <code>573BFD6B…BF62</code>. Go comes from go.dev, checked against its published checksums. Controls follow the CIS Debian Linux Benchmark, Level 1 Server, where it fits.
+      <br />Companion script: <a href="server-setup.sh"><code>server-setup.sh</code></a> in this folder; your settings go in <code>server-setup.conf</code> next to it (A5). nginx steps follow nginx.org's Debian instructions; key fingerprints <code>8540A6F1…B49F6B46</code>, <code>573BFD6B…BF62</code> and <code>9E9BE90E…88A2B3</code>. Go comes from go.dev, checked against its published checksums. Controls follow the CIS Debian Linux Benchmark, Level 1 Server, where it fits.
       <br />Press <span class="kbd">Copy</span> on any command block to copy it to your clipboard.
     </div>
   </main>
