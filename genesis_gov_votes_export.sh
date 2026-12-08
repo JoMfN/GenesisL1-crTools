@@ -34,7 +34,9 @@ set -euo pipefail
 #     (a state-synced node only has txs from its snapshot height onward).
 #   - CometBFT caps tx_search per_page at 100 server-side; --per-page is clamped to 1..100.
 #     All pages are always fetched, so the page size only changes the number of requests.
-#   - The validator list is paged through completely (the SDK default page is 100).
+#   - The validator and proposal lists are paged through completely (the SDK default page
+#     is 100). Paging flag names are read from `genesisd ... --help`, since AutoCLI
+#     (SDK v0.50+) uses --page-limit/--page-offset instead of --limit/--offset.
 #   - Direct MsgVote / MsgVoteWeighted and authz-wrapped (MsgExec) votes are decoded.
 #   - Voter accounts are mapped to validators via `genesisd debug addr <valoper>`.
 #     Validators that no longer exist in state cannot be mapped; their votes are not exported.
@@ -250,25 +252,63 @@ check_rpc() {
   [ "$idx" != "off" ] || rpc_die "tx_index is off on ${RPC}: vote txs cannot be searched. Use a node with [tx_index] indexer = \"kv\"."
 }
 
-# All proposals whose voting period is over (PASSED / REJECTED / FAILED) with id >= $1.
-list_finished_proposals() {
-  local since="$1" offset=0 page n
+# paged_list OUT KEY ARGS...
+# Runs `genesisd ARGS... -o json` page by page and appends every element of .KEY to OUT
+# as one JSON line. The pagination flag names are read from the command's --help,
+# because they differ between CLI generations:
+#   hand-written CLI (SDK <= v0.47):  --limit / --offset
+#   AutoCLI          (SDK >= v0.50):  --page-limit / --page-offset
+#   very old CLI:                     no paging flags (returns everything at once)
+paged_list() {
+  local out="$1" key="$2"
+  shift 2
+  local help lim off page n first prev_first="" offset=0
+  help="$(genesisd "$@" --help 2>&1 </dev/null)" || true
+  lim="$(grep -oE -- '--(page-)?limit' <<<"$help" | head -n1)" || true
+  off="$(grep -oE -- '--(page-)?offset' <<<"$help" | head -n1)" || true
+  echo "genesisd $*: paging flags ${lim:-(none)} ${off:-(none)}" >&2
+
   while :; do
-    if ! page="$(genesisd query gov proposals --node "$NODE" -o json --limit "$LIST_LIMIT" --offset "$offset" 2>"$TMP/err" </dev/null)"; then
-      # The SDK answers "no proposals found" instead of returning an empty page.
-      if (( offset > 0 )) || grep -qi 'no proposals found' "$TMP/err"; then break; fi
-      die "query gov proposals failed: $(last_err)"
+    local -a pg=()
+    if [ -n "$lim" ] && [ -n "$off" ]; then
+      pg=("$lim" "$LIST_LIMIT" "$off" "$offset")
+    elif [ -n "$lim" ]; then
+      pg=("$lim" 100000)              # no offset flag: ask for everything in one page
     fi
-    jq -r --argjson since "$since" '
-      (.proposals // [])[]
-      | select((.status // "" | tostring) | test("PASSED|REJECTED|FAILED"))
-      | ((.id // .proposal_id) | tonumber) as $id
-      | select($id >= $since)
-      | $id' <<<"$page"
-    n="$(jq '(.proposals // []) | length' <<<"$page")"
-    (( n >= LIST_LIMIT )) || break
+    if ! page="$(genesisd "$@" --node "$NODE" -o json ${pg[@]+"${pg[@]}"} 2>"$TMP/err" </dev/null)"; then
+      (( offset > 0 )) && return 0    # some SDKs error past the last page instead of returning []
+      return 1
+    fi
+    n="$(jq --arg k "$key" '(.[$k] // []) | length' <<<"$page")"
+    first="$(jq -c --arg k "$key" '(.[$k] // [])[0]' <<<"$page")"
+    if (( offset > 0 )) && [ "$first" = "$prev_first" ]; then
+      warn "genesisd $*: ${off} returned the same page twice; stopping"
+      return 0
+    fi
+    jq -c --arg k "$key" '(.[$k] // [])[]' <<<"$page" >> "$out"
+    [ -n "$lim" ] && [ -n "$off" ] && (( n >= LIST_LIMIT )) || break
+    prev_first="$first"
     offset=$(( offset + LIST_LIMIT ))
   done
+
+  if [ -z "$lim" ] && (( n == 100 )); then
+    warn "genesisd $*: exactly 100 results and no paging flag found; the list may be truncated"
+  fi
+}
+
+# All proposals whose voting period is over (PASSED / REJECTED / FAILED) with id >= $1.
+list_finished_proposals() {
+  local since="$1" all="$TMP/proposals.jsonl"
+  : > "$all"
+  if ! paged_list "$all" proposals query gov proposals; then
+    # Older SDKs answer "no proposals found" instead of returning an empty list.
+    grep -qi 'no proposals found' "$TMP/err" || die "query gov proposals failed: $(last_err)"
+  fi
+  jq -r --argjson since "$since" '
+    select((.status // "" | tostring) | test("PASSED|REJECTED|FAILED"))
+    | ((.id // .proposal_id) | tonumber) as $id
+    | select($id >= $since)
+    | $id' "$all"
 }
 
 resolve_proposal_ids() {
@@ -364,16 +404,10 @@ end
 JQ
 
 build_validator_map() {
-  local out="$1" all="$TMP/validators.jsonl" offset=0 page n
+  local out="$1" all="$TMP/validators.jsonl"
   : > "$all"
-  while :; do
-    page="$(genesisd query staking validators --node "$NODE" -o json --limit "$LIST_LIMIT" --offset "$offset" 2>"$TMP/err" </dev/null)" \
-      || die "query staking validators failed at offset ${offset}: $(last_err)"
-    jq -c '(.validators // [])[]' <<<"$page" >> "$all"
-    n="$(jq '(.validators // []) | length' <<<"$page")"
-    (( n >= LIST_LIMIT )) || break
-    offset=$(( offset + LIST_LIMIT ))
-  done
+  paged_list "$all" validators query staking validators \
+    || die "query staking validators failed: $(last_err)"
 
   local min_base n_all n_bonded n_kept=0
   min_base="$(min_stake_base)"
